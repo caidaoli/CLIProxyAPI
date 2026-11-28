@@ -827,13 +827,13 @@ func (m *Manager) SetSelector(selector Selector) {
 		m.mu.Unlock()
 		return
 	}
+	stopOldSelector := !m.selectorStopped
 	m.selector = selector
+	m.selectorStopped = false
 	m.mu.Unlock()
 
-	if oldSelector != nil {
-		if stoppable, ok := oldSelector.(StoppableSelector); ok {
-			stoppable.Stop()
-		}
+	if stoppable, ok := oldSelector.(StoppableSelector); stopOldSelector && ok {
+		stoppable.Stop()
 	}
 	if m.scheduler != nil {
 		m.scheduler.setSelector(selector)
@@ -1478,6 +1478,11 @@ func (m *Manager) pickViaPluginScheduler(ctx context.Context, scheduler PluginSc
 		Candidates: schedulerAuthCandidates(candidates),
 	}
 	resp, handled, errPick := scheduler.PickAuth(ctx, req)
+	if ctx != nil {
+		if errCtx := ctx.Err(); errCtx != nil {
+			return nil, true, nil, errCtx
+		}
+	}
 	if errPick != nil {
 		return nil, true, nil, errPick
 	}

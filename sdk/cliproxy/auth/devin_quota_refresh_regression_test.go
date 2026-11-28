@@ -3,6 +3,7 @@ package auth
 import (
 	"context"
 	"net/http"
+	"sync"
 	"testing"
 	"time"
 
@@ -163,6 +164,34 @@ func TestDevinRefresh_RestoredQuotaReleasesCredentialCooldown(t *testing.T) {
 		if blocked, _, _ := isAuthBlockedForModel(stored, mID, time.Now()); blocked {
 			t.Fatalf("model %s still blocked for selection after restored refresh", mID)
 		}
+	}
+}
+
+func TestDevinRefresh_CompletionAllowsShutdownToFlushReleasedQuota(t *testing.T) {
+	withQuotaCooldownEnabled(t)
+	m, auth, model, sibling := devinRefreshAuthFixture(t, "devin-refresh-shutdown")
+	store := &recordingCooldownStateStore{}
+	m.SetCooldownStateStore(store)
+	base := devinExhaustedAuth(t, m, auth.ID, model, sibling, time.Now().Add(72*time.Hour))
+	flushCooldownStateForTest(t, m)
+	if len(store.savedRecords()) == 0 {
+		t.Fatal("expected persisted cooldown before refresh")
+	}
+
+	completed := false
+	ctx := withAutoRefreshPersistDone(t.Context(), sync.OnceFunc(func() {
+		completed = true
+		flushCooldownStateForTest(t, m)
+		if records := store.savedRecords(); len(records) != 0 {
+			t.Errorf("cooldowns after flushing at refresh completion = %+v, want none", records)
+		}
+	}))
+	updated := devinRefreshedObservation(base, "80%", "55%", time.Time{}, time.Time{})
+	if _, err := m.UpdateRefreshedAuth(ctx, base, updated); err != nil {
+		t.Fatalf("UpdateRefreshedAuth: %v", err)
+	}
+	if !completed {
+		t.Fatal("refresh completion was not reported")
 	}
 }
 

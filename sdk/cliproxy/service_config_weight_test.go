@@ -44,7 +44,7 @@ func TestServiceRejectsInvalidCredentialWeightConfigCommit(t *testing.T) {
 }
 
 type trackingStoppableSelector struct {
-	stopped bool
+	stopCount int
 }
 
 func (s *trackingStoppableSelector) Pick(ctx context.Context, provider, model string, opts cliproxyexecutor.Options, auths []*coreauth.Auth) (*coreauth.Auth, error) {
@@ -52,7 +52,7 @@ func (s *trackingStoppableSelector) Pick(ctx context.Context, provider, model st
 }
 
 func (s *trackingStoppableSelector) Stop() {
-	s.stopped = true
+	s.stopCount++
 }
 
 func TestApplyManagerConfigStopsReplacedServiceAffinitySelector(t *testing.T) {
@@ -71,7 +71,20 @@ func TestApplyManagerConfigStopsReplacedServiceAffinitySelector(t *testing.T) {
 		t.Fatal("applyManagerConfig failed")
 	}
 
-	if !tracking.stopped {
-		t.Fatal("expected replaced selector to be stopped during routing config apply")
+	if tracking.stopCount != 1 {
+		t.Fatalf("selector Stop calls = %d, want 1 during routing config apply", tracking.stopCount)
+	}
+}
+
+func TestServiceShutdownRepeatedCallsStopSelectorOnce(t *testing.T) {
+	selector := &trackingStoppableSelector{}
+	service := &Service{coreManager: coreauth.NewManager(nil, selector, nil)}
+	for range 2 {
+		if err := service.Shutdown(context.Background()); err != nil {
+			t.Fatalf("Shutdown: %v", err)
+		}
+	}
+	if selector.stopCount != 1 {
+		t.Fatalf("selector Stop calls = %d, want 1 after repeated shutdown", selector.stopCount)
 	}
 }
