@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/antigravity"
 	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
@@ -30,7 +31,7 @@ type antigravityRejectedGrantExecutor struct {
 }
 
 func (*antigravityRejectedGrantExecutor) Refresh(context.Context, *Auth) (*Auth, error) {
-	return nil, &Error{HTTPStatus: http.StatusUnauthorized, Message: "refresh grant rejected"}
+	return nil, antigravity.TerminalOAuthGrantError("invalid_rapt")
 }
 
 func TestManagerExecute_AntigravityCreditsUsesUnexpiredAccessTokenAfterGrantRejection(t *testing.T) {
@@ -44,9 +45,15 @@ func TestManagerExecute_AntigravityCreditsUsesUnexpiredAccessTokenAfterGrantReje
 		}
 	})
 	authID := authIDs[0]
-	exec.executeFn = func(ctx context.Context, _ *Auth, _ cliproxyexecutor.Request, _ cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
+	exec.executeFn = func(ctx context.Context, auth *Auth, _ cliproxyexecutor.Request, _ cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
 		if !AntigravityCreditsRequested(ctx) {
-			return cliproxyexecutor.Response{}, &Error{HTTPStatus: http.StatusTooManyRequests, Message: "quota exhausted"}
+			return cliproxyexecutor.Response{}, &Error{
+				HTTPStatus: http.StatusServiceUnavailable,
+				Message:    `{"error":{"code":503,"status":"UNAVAILABLE","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"MODEL_CAPACITY_EXHAUSTED"}]}}`,
+			}
+		}
+		if auth.ID != authID || !auth.RequiresSignIn || !auth.HasValidAccessToken(time.Now()) {
+			t.Fatalf("credits fallback received auth %q; want %q with rejected grant and usable access", auth.ID, authID)
 		}
 		return cliproxyexecutor.Response{Payload: []byte("credits-ok")}, nil
 	}

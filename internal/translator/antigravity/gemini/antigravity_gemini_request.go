@@ -40,6 +40,9 @@ func ConvertGeminiRequestToAntigravity(modelName string, inputRawJSON []byte, _ 
 	}
 	functionNameMap := util.SanitizedFunctionNameMap(inputRawJSON)
 	reqDoc := ojson.NewDoc(inputRawJSON)
+	if errMedia := translatorcommon.ValidateAntigravityGeminiMedia(reqDoc.Get("@this")); errMedia != nil {
+		return nil, errMedia
+	}
 	if reqDoc.Get("model").Exists() {
 		_ = reqDoc.Delete("model")
 	}
@@ -646,32 +649,6 @@ func selectGroupResponses(collected []ojson.Result, group *FunctionCallGroup) ([
 	return selected, remaining
 }
 
-func normalizeAntigravityInlineDataPart(part ojson.Result) ([]byte, bool) {
-	inline := part.Get("inlineData")
-	if !inline.Exists() {
-		inline = part.Get("inline_data")
-	}
-	if !inline.Exists() {
-		return nil, false
-	}
-	data := inline.Get("data").String()
-	if data == "" {
-		return nil, false
-	}
-	mimeType := inline.Get("mimeType").String()
-	if mimeType == "" {
-		mimeType = inline.Get("mime_type").String()
-	}
-	if mimeType == "" {
-		// Cloud Code Assist ignores inlineData without mimeType.
-		mimeType = "image/png"
-	}
-	outDoc := ojson.NewDoc([]byte(`{"inlineData":{"mimeType":"","data":""}}`))
-	_ = outDoc.Set("inlineData.mimeType", mimeType)
-	_ = outDoc.Set("inlineData.data", data)
-	return outDoc.Bytes(), true
-}
-
 func functionResponseFieldKey(part ojson.Result) string {
 	if part.Get("functionResponse").Exists() {
 		return "functionResponse"
@@ -716,7 +693,7 @@ func collectFunctionResponsesWithSiblingInlineData(parts ojson.Result) ([]ojson.
 			}
 			return true
 		}
-		imagePart, ok := normalizeAntigravityInlineDataPart(part)
+		imagePart, ok := translatorcommon.NormalizeAntigravityInlineDataPart(part)
 		if !ok {
 			otherParts = append(otherParts, []byte(part.Raw))
 			return true
