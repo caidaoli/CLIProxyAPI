@@ -1165,6 +1165,22 @@ func (p antigravityTestTransportProvider) RoundTripperFor(*cliproxyauth.Auth) ht
 	return p.transport
 }
 
+type antigravityCreditsPreparationExecutor struct {
+	*AntigravityExecutor
+	onCapacityError     func()
+	creditsPreparations int
+}
+
+func (e *antigravityCreditsPreparationExecutor) PrepareRequestAuth(ctx context.Context, auth *cliproxyauth.Auth) (*cliproxyauth.Auth, error) {
+	if !cliproxyauth.AntigravityCreditsRequested(ctx) {
+		e.onCapacityError()
+		cliproxyexecutor.MarkUpstreamAttempt(ctx)
+		return nil, statusErr{code: http.StatusServiceUnavailable, msg: `{"error":{"code":503,"status":"UNAVAILABLE","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"MODEL_CAPACITY_EXHAUSTED"}]}}`}
+	}
+	e.creditsPreparations++
+	return e.AntigravityExecutor.PrepareRequestAuth(ctx, auth)
+}
+
 func TestAntigravityCreditsPreparationPreservesValidAccessToken(t *testing.T) {
 	const model = "claude-credits-prepare-test"
 	for _, tc := range []struct {
@@ -1188,31 +1204,23 @@ func TestAntigravityCreditsPreparationPreservesValidAccessToken(t *testing.T) {
 				t.Cleanup(func() { cliproxyauth.SetDeleteUnauthorizedAuth(false) })
 				manager := cliproxyauth.NewManager(nil, &cliproxyauth.FillFirstSelector{}, nil)
 				manager.SetConfig(cfg)
-				manager.RegisterExecutor(NewAntigravityExecutor(cfg))
 				id := "ag-credits-prepare-" + tc.name + "-" + mode
 				now := time.Now()
-				var host string
-				var inferenceCalls int
-				manager.SetRoundTripperProvider(antigravityTestTransportProvider{roundTripperFunc(func(req *http.Request) (*http.Response, error) {
-					if req.URL.Path == antigravityStreamPath {
-						inferenceCalls++
-						if inferenceCalls != 1 {
-							t.Fatalf("inference calls = %d, want one", inferenceCalls)
-						}
+				executor := &antigravityCreditsPreparationExecutor{
+					AntigravityExecutor: NewAntigravityExecutor(cfg),
+					onCapacityError: func() {
 						_, updated, errModify := manager.Modify(ctx, id, 0, func(auth *cliproxyauth.Auth) error {
-							delete(auth.Metadata, "project_id")
 							auth.Metadata["expired"] = now.Add(tc.expiresIn).Format(time.RFC3339)
 							return nil
 						})
 						if errModify != nil || !updated {
-							t.Fatalf("update credential before credits preparation: %v", errModify)
+							t.Fatalf("update expiry before credits preparation: %v", errModify)
 						}
-						return &http.Response{
-							StatusCode: http.StatusServiceUnavailable,
-							Header:     make(http.Header),
-							Body:       io.NopCloser(strings.NewReader(`{"error":{"code":503,"status":"UNAVAILABLE","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"MODEL_CAPACITY_EXHAUSTED"}]}}`)),
-						}, nil
-					}
+					},
+				}
+				manager.RegisterExecutor(executor)
+				var host string
+				manager.SetRoundTripperProvider(antigravityTestTransportProvider{roundTripperFunc(func(req *http.Request) (*http.Response, error) {
 					host = req.URL.Host
 					return &http.Response{
 						StatusCode: http.StatusUnauthorized,
@@ -1230,7 +1238,6 @@ func TestAntigravityCreditsPreparationPreservesValidAccessToken(t *testing.T) {
 						"access_token":  "access-token",
 						"refresh_token": tc.refreshToken,
 						"expired":       now.Add(time.Hour).Format(time.RFC3339),
-						"project_id":    "initial-project",
 					},
 					ModelStates: map[string]*cliproxyauth.ModelState{otherModel: {
 						Unavailable:    true,
@@ -1257,8 +1264,8 @@ func TestAntigravityCreditsPreparationPreservesValidAccessToken(t *testing.T) {
 				} else {
 					_, err = manager.Execute(ctx, []string{"antigravity"}, req, opts)
 				}
-				if err == nil || inferenceCalls != 1 {
-					t.Fatalf("inference calls = %d, error = %v, want one failed inference and preparation", inferenceCalls, err)
+				if err == nil || executor.creditsPreparations != 1 {
+					t.Fatalf("credits preparations = %d, error = %v, want one failed credits preparation", executor.creditsPreparations, err)
 				}
 				if host != tc.wantHost {
 					t.Fatalf("upstream host = %q, want %q", host, tc.wantHost)

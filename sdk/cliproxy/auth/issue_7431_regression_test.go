@@ -964,9 +964,8 @@ func TestIssue7431_SameLayerForceCooldownAndPersistenceAndEpochRaces(t *testing.
 		}
 
 		cdsDir := t.TempDir()
-		fileStore := NewFileCooldownStateStore(cdsDir)
 		mgr1 := NewManager(nil, &RoundRobinSelector{}, nil)
-		mgr1.SetCooldownStateStore(fileStore)
+		setIssue7431FileCooldownStore(t, mgr1, cdsDir)
 		mgr1.SetConfig(cfgOn)
 
 		// Auth 1: 2m force cooldown on model-x, then extended to 10m by an ordinary 429.
@@ -1003,7 +1002,7 @@ func TestIssue7431_SameLayerForceCooldownAndPersistenceAndEpochRaces(t *testing.
 
 		// Restart with disable-cooling: true and restore from real .cds files on disk.
 		mgr2 := NewManager(nil, &RoundRobinSelector{}, nil)
-		mgr2.SetCooldownStateStore(NewFileCooldownStateStore(cdsDir))
+		setIssue7431FileCooldownStore(t, mgr2, cdsDir)
 		mgr2.SetConfig(cfgOff)
 		for _, id := range []string{a1.ID, a2.ID} {
 			if _, errReg := mgr2.Register(WithSkipPersist(ctx), &Auth{
@@ -1167,7 +1166,7 @@ func TestIssue7431_SameLayerForceCooldownAndPersistenceAndEpochRaces(t *testing.
 		}
 		cdsDir := t.TempDir()
 		mgr := NewManager(nil, &RoundRobinSelector{}, nil)
-		mgr.SetCooldownStateStore(NewFileCooldownStateStore(cdsDir))
+		setIssue7431FileCooldownStore(t, mgr, cdsDir)
 		mgr.SetConfig(cfg)
 
 		a := &Auth{
@@ -1208,7 +1207,7 @@ func TestIssue7431_SameLayerForceCooldownAndPersistenceAndEpochRaces(t *testing.
 		}
 		mgr.PersistCooldownStates(ctx)
 		mgrRestored := NewManager(nil, &RoundRobinSelector{}, nil)
-		mgrRestored.SetCooldownStateStore(NewFileCooldownStateStore(cdsDir))
+		setIssue7431FileCooldownStore(t, mgrRestored, cdsDir)
 		mgrRestored.SetConfig(cfg)
 		if _, errReg := mgrRestored.Register(WithSkipPersist(ctx), &Auth{
 			ID: a.ID, Provider: providerKey, Status: StatusActive, Attributes: map[string]string{"provider_key": providerKey},
@@ -1689,7 +1688,7 @@ func TestIssue7431_SameLayerForceCooldownAndPersistenceAndEpochRaces(t *testing.
 		}
 		cdsPath := t.TempDir() + "/modelless-429.cds"
 		mgr := NewManager(nil, &RoundRobinSelector{}, nil)
-		mgr.SetCooldownStateStore(NewFileCooldownStateStore(cdsPath))
+		setIssue7431FileCooldownStore(t, mgr, cdsPath)
 		mgr.SetConfig(cfg)
 		if _, errReg := mgr.Register(WithSkipPersist(ctx), &Auth{
 			ID: "ml429-auth", Provider: providerKey, Status: StatusActive,
@@ -1723,7 +1722,7 @@ func TestIssue7431_SameLayerForceCooldownAndPersistenceAndEpochRaces(t *testing.
 
 		mgr.PersistCooldownStates(ctx)
 		mgr2 := NewManager(nil, &RoundRobinSelector{}, nil)
-		mgr2.SetCooldownStateStore(NewFileCooldownStateStore(cdsPath))
+		setIssue7431FileCooldownStore(t, mgr2, cdsPath)
 		mgr2.SetConfig(cfg)
 		if _, errReg := mgr2.Register(WithSkipPersist(ctx), &Auth{
 			ID: "ml429-auth", Provider: providerKey, Status: StatusActive,
@@ -1753,7 +1752,7 @@ func TestIssue7431_SameLayerForceCooldownAndPersistenceAndEpochRaces(t *testing.
 		}
 		cdsPath := t.TempDir() + "/dual-force.cds"
 		mgr := NewManager(nil, &RoundRobinSelector{}, nil)
-		mgr.SetCooldownStateStore(NewFileCooldownStateStore(cdsPath))
+		setIssue7431FileCooldownStore(t, mgr, cdsPath)
 		mgr.SetConfig(cfg)
 		for _, id := range []string{"dual-short-cred-long-auth", "dual-long-cred-short-auth"} {
 			if _, errReg := mgr.Register(WithSkipPersist(ctx), &Auth{
@@ -1801,7 +1800,7 @@ func TestIssue7431_SameLayerForceCooldownAndPersistenceAndEpochRaces(t *testing.
 
 		mgr.PersistCooldownStates(ctx)
 		mgr2 := NewManager(nil, &RoundRobinSelector{}, nil)
-		mgr2.SetCooldownStateStore(NewFileCooldownStateStore(cdsPath))
+		setIssue7431FileCooldownStore(t, mgr2, cdsPath)
 		mgr2.SetConfig(cfg)
 		for _, id := range []string{"dual-short-cred-long-auth", "dual-long-cred-short-auth"} {
 			if _, errReg := mgr2.Register(WithSkipPersist(ctx), &Auth{
@@ -1916,7 +1915,7 @@ func TestIssue7431_SameLayerForceCooldownAndPersistenceAndEpochRaces(t *testing.
 		}
 		cdsPath := t.TempDir() + "/agg-force.cds"
 		mgr := NewManager(nil, &RoundRobinSelector{}, nil)
-		mgr.SetCooldownStateStore(NewFileCooldownStateStore(cdsPath))
+		setIssue7431FileCooldownStore(t, mgr, cdsPath)
 		mgr.SetConfig(cfg)
 		if _, errReg := mgr.Register(WithSkipPersist(ctx), &Auth{
 			ID: "agg-force-auth", Provider: providerKey, Status: StatusActive,
@@ -1956,7 +1955,7 @@ func TestIssue7431_SameLayerForceCooldownAndPersistenceAndEpochRaces(t *testing.
 
 		mgr.PersistCooldownStates(ctx)
 		mgr2 := NewManager(nil, &RoundRobinSelector{}, nil)
-		mgr2.SetCooldownStateStore(NewFileCooldownStateStore(cdsPath))
+		setIssue7431FileCooldownStore(t, mgr2, cdsPath)
 		mgr2.SetConfig(cfg)
 		if _, errReg := mgr2.Register(WithSkipPersist(ctx), &Auth{
 			ID: "agg-force-auth", Provider: providerKey, Status: StatusActive,
@@ -2024,7 +2023,7 @@ func TestIssue7431_SameLayerForceCooldownAndPersistenceAndEpochRaces(t *testing.
 	t.Run("ordinary-credential-quota-plus-longer-auth-force-preserves-auth-force-across-disk-restore", func(t *testing.T) {
 		cdsPath := t.TempDir() + "/ord-cred-long-force.cds"
 		mgr := NewManager(nil, &RoundRobinSelector{}, nil)
-		mgr.SetCooldownStateStore(NewFileCooldownStateStore(cdsPath))
+		setIssue7431FileCooldownStore(t, mgr, cdsPath)
 		if _, errReg := mgr.Register(WithSkipPersist(ctx), &Auth{
 			ID: "ord-cred-force-auth", Provider: "xai", Status: StatusActive,
 		}); errReg != nil {
@@ -2047,7 +2046,7 @@ func TestIssue7431_SameLayerForceCooldownAndPersistenceAndEpochRaces(t *testing.
 		mgr.PersistCooldownStates(ctx)
 
 		mgr2 := NewManager(nil, &RoundRobinSelector{}, nil)
-		mgr2.SetCooldownStateStore(NewFileCooldownStateStore(cdsPath))
+		setIssue7431FileCooldownStore(t, mgr2, cdsPath)
 		if _, errReg := mgr2.Register(WithSkipPersist(ctx), &Auth{
 			ID: "ord-cred-force-auth", Provider: "xai", Status: StatusActive,
 		}); errReg != nil {
@@ -2134,7 +2133,7 @@ func TestIssue7431_SameLayerForceCooldownAndPersistenceAndEpochRaces(t *testing.
 
 		cdsPath := t.TempDir() + "/long-ord-short-force.cds"
 		mgr := NewManager(nil, &RoundRobinSelector{}, nil)
-		mgr.SetCooldownStateStore(NewFileCooldownStateStore(cdsPath))
+		setIssue7431FileCooldownStore(t, mgr, cdsPath)
 		mgr.SetConfig(cfgCoolOn)
 		if _, errReg := mgr.Register(WithSkipPersist(ctx), &Auth{
 			ID: "reverse-dual-auth", Provider: providerKey, Status: StatusActive,
@@ -2171,7 +2170,7 @@ func TestIssue7431_SameLayerForceCooldownAndPersistenceAndEpochRaces(t *testing.
 
 		// 4. Also verify restoring pre-reload .cds directly into a disable-cooling: true manager clamps to 2m.
 		mgr2 := NewManager(nil, &RoundRobinSelector{}, nil)
-		mgr2.SetCooldownStateStore(NewFileCooldownStateStore(cdsPath))
+		setIssue7431FileCooldownStore(t, mgr2, cdsPath)
 		mgr2.SetConfig(cfgCoolOff)
 		if _, errReg := mgr2.Register(WithSkipPersist(ctx), &Auth{
 			ID: "reverse-dual-auth", Provider: providerKey, Status: StatusActive,
@@ -2551,6 +2550,16 @@ func TestIssue7431_SameLayerForceCooldownAndPersistenceAndEpochRaces(t *testing.
 		}
 		if IsAuthAvailableForModel(got, "model-a", baseNow.Add(15*time.Minute)) {
 			t.Fatalf("expected model-a 30m force cooldown to stay blocked at +15m: %+v", got.ModelStates["model-a"])
+		}
+	})
+}
+
+func setIssue7431FileCooldownStore(t *testing.T, manager *Manager, path string) {
+	t.Helper()
+	manager.SetCooldownStateStore(NewFileCooldownStateStore(path))
+	t.Cleanup(func() {
+		if errFlush := manager.FlushCooldownStates(context.Background()); errFlush != nil {
+			t.Errorf("FlushCooldownStates() error = %v", errFlush)
 		}
 	})
 }

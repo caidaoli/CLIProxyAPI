@@ -94,6 +94,11 @@ func TestAntigravityRefreshDeletesOnlyConfirmedExpiredCredentials(t *testing.T) 
 			delete: true,
 		},
 		{
+			name:   "structured grant revocation reported as HTTP 401",
+			err:    unauthorizedAntigravityGrantError{antigravity.TerminalOAuthGrantError("invalid_grant")},
+			delete: true,
+		},
+		{
 			name: "unconfirmed invalid grant",
 			err:  &refreshOAuthError{status: http.StatusBadRequest, code: "invalid_grant", message: "invalid_grant"},
 		},
@@ -140,6 +145,14 @@ func TestAntigravityRefreshDeletesOnlyConfirmedExpiredCredentials(t *testing.T) 
 		})
 	}
 }
+
+type unauthorizedAntigravityGrantError struct {
+	antigravity.TerminalOAuthGrantError
+}
+
+func (e unauthorizedAntigravityGrantError) Unwrap() error              { return e.TerminalOAuthGrantError }
+func (unauthorizedAntigravityGrantError) StatusCode() int              { return http.StatusUnauthorized }
+func (unauthorizedAntigravityGrantError) IsTerminalUnauthorized() bool { return true }
 
 type typedAntigravityRefreshErr struct {
 	statusCode         int
