@@ -156,6 +156,7 @@ var antigravityClaudeGeminiThoughtSignaturePaths = [][]string{
 	{"function_response", "thoughtSignature"},
 	{"function_response", "thought_signature"},
 	{"extra_content", "google", "thought_signature"},
+	{"extra_content", "google", "thoughtSignature"},
 }
 
 type antigravityClaudeGeminiRawSignatureScan struct {
@@ -275,12 +276,20 @@ func hasKeyAtPath(value map[string]any, path ...string) bool {
 }
 
 func antigravityClaudeGeminiPartThoughtSignature(part map[string]any) (string, bool) {
+	var fallback string
+	var hasFallback bool
 	for _, path := range antigravityClaudeGeminiThoughtSignaturePaths {
 		if value, ok := stringAtPath(part, path...); ok {
-			return value, true
+			if strings.TrimSpace(value) != "" {
+				return value, true
+			}
+			if !hasFallback {
+				fallback = value
+				hasFallback = true
+			}
 		}
 	}
-	return "", false
+	return fallback, hasFallback
 }
 
 func stripAntigravityClaudeGeminiPartThoughtSignatureFields(part map[string]any) *ojson.Doc {

@@ -10,6 +10,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/antigravity"
+	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	internalusage "github.com/router-for-me/CLIProxyAPI/v8/internal/usage"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	coreusage "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
@@ -580,19 +582,29 @@ func TestManagerAutoRefreshDeletesRejectedGrantAtAccessTokenExpiry(t *testing.T)
 	SetDeleteUnauthorizedAuth(true)
 	t.Cleanup(func() { SetDeleteUnauthorizedAuth(false) })
 
-	for _, status := range []int{http.StatusUnauthorized, http.StatusBadRequest} {
-		t.Run(fmt.Sprint(status), func(t *testing.T) {
+	for _, tc := range []struct {
+		name, provider, refreshMode string
+		refreshErr                  error
+	}{
+		{"codex_unauthorized", "codex", "", &refreshOAuthError{status: http.StatusUnauthorized, code: "refresh_token_expired", message: "refresh_token_expired"}},
+		{"codex_bad_request", "codex", "", &refreshOAuthError{status: http.StatusBadRequest, code: "refresh_token_expired", message: "refresh_token_expired"}},
+		{"antigravity_lazy", "antigravity", "lazy", antigravity.TerminalOAuthGrantError("invalid_grant")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			store := newBlockingDeleteStore()
 			close(store.allowDelete)
 			manager := NewManager(store, nil, nil)
+			cfg := &internalconfig.Config{}
+			cfg.Antigravity.RefreshMode = tc.refreshMode
+			manager.SetConfig(cfg)
 			executor := &oauthRefreshFailureExecutor{
-				schedulerProviderTestExecutor: schedulerProviderTestExecutor{provider: "codex"},
-				err:                           &refreshOAuthError{status: status, code: "refresh_token_expired", message: "refresh_token_expired"},
+				schedulerProviderTestExecutor: schedulerProviderTestExecutor{provider: tc.provider},
+				err:                           tc.refreshErr,
 			}
 			manager.RegisterExecutor(executor)
 			auth := &Auth{
 				ID:       "rejected-grant-expiry",
-				Provider: "codex",
+				Provider: tc.provider,
 				Status:   StatusActive,
 				Metadata: map[string]any{
 					"access_token":  "still-valid-token",
@@ -608,7 +620,7 @@ func TestManagerAutoRefreshDeletesRejectedGrantAtAccessTokenExpiry(t *testing.T)
 			}
 			retained, ok := manager.GetByID(auth.ID)
 			if !ok || retained.Unavailable || !retained.RequiresSignIn {
-				t.Fatalf("auth after terminal refresh = %#v, want active credential requiring sign-in", retained)
+				t.Fatal("expected active credential requiring sign-in after terminal refresh")
 			}
 			if _, _, errModify := manager.Modify(context.Background(), auth.ID, 0, func(current *Auth) error {
 				current.Metadata["expired"] = time.Now().Add(-time.Minute).UTC().Format(time.RFC3339)

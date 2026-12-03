@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	"golang.org/x/sync/singleflight"
 )
@@ -94,6 +95,51 @@ func TestAntigravityEnsureAccessTokenUsesFiveMinuteSafetyWindow(t *testing.T) {
 			t.Fatalf("ensureAccessToken() = %q, %#v, want empty result after failed refresh", token, updated)
 		}
 	})
+}
+
+func TestAntigravityPrepareRequestUsesConfiguredRefreshLead(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		refreshLead string
+		validFor    time.Duration
+		wantRefresh bool
+	}{
+		{name: "shorter lead reuses access token", refreshLead: "2m", validFor: 4 * time.Minute},
+		{name: "longer lead refreshes access token", refreshLead: "8m", validFor: 6 * time.Minute, wantRefresh: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			exec := NewAntigravityExecutor(&config.Config{
+				Antigravity: config.AntigravityConfig{RefreshLead: tc.refreshLead},
+			})
+			auth := &cliproxyauth.Auth{
+				Metadata: map[string]any{
+					"access_token": "expiring-access",
+					"expired":      time.Now().Add(tc.validFor).Format(time.RFC3339),
+				},
+			}
+			req, errReq := http.NewRequestWithContext(t.Context(), http.MethodGet, "https://example.invalid", nil)
+			if errReq != nil {
+				t.Fatal(errReq)
+			}
+
+			errPrepare := exec.PrepareRequest(req, auth)
+			if tc.wantRefresh {
+				if errPrepare == nil || errPrepare.Error() != "missing refresh token" {
+					t.Fatalf("PrepareRequest() error = %v, want missing refresh token", errPrepare)
+				}
+				if got := req.Header.Get("Authorization"); got != "" {
+					t.Fatalf("Authorization = %q after failed refresh, want no value", got)
+				}
+				return
+			}
+			if errPrepare != nil {
+				t.Fatalf("PrepareRequest() error = %v", errPrepare)
+			}
+			if got := req.Header.Get("Authorization"); got != "Bearer expiring-access" {
+				t.Fatalf("Authorization = %q, want Bearer expiring-access", got)
+			}
+		})
+	}
 }
 
 func TestAntigravityRefresh_DeduplicatesConcurrentRefresh(t *testing.T) {

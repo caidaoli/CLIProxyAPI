@@ -249,7 +249,7 @@ func (m *Manager) wrapStreamResultWithCancel(ctx context.Context, auth *Auth, pr
 						failed = true
 						return false
 					}
-					if !isRequestScopedError(chunk.Err) {
+					if !isRequestScopedError(chunk.Err) && errorCodeFromError(chunk.Err) != ErrorCodeTransientTransport {
 						failed = true
 						return false
 					}
@@ -329,15 +329,31 @@ func (m *Manager) wrapStreamResultWithCancel(ctx context.Context, auth *Auth, pr
 				return true
 			}
 		}
+		stopForwarding := func() {
+			if cancelAttempt != nil {
+				cancelAttempt()
+			}
+			if failed || ctx == nil || ctx.Err() == nil {
+				discardStreamChunks(remaining)
+				return
+			}
+			// The upstream may still report the error that preceded cancellation.
+			// Record it through the existing filters while closing output promptly.
+			forward = false
+			go func() {
+				for chunk := range remaining {
+					if chunk.Err != nil && !failed {
+						emit(chunk)
+					}
+				}
+			}()
+		}
 		for _, chunk := range buffered {
 			if !forward {
 				break
 			}
 			if ok := emit(chunk); !ok {
-				if cancelAttempt != nil {
-					cancelAttempt()
-				}
-				discardStreamChunks(remaining)
+				stopForwarding()
 				return
 			}
 		}
@@ -354,10 +370,7 @@ func (m *Manager) wrapStreamResultWithCancel(ctx context.Context, auth *Auth, pr
 				default:
 					select {
 					case <-ctx.Done():
-						if cancelAttempt != nil {
-							cancelAttempt()
-						}
-						discardStreamChunks(remaining)
+						stopForwarding()
 						return
 					case chunk, open = <-remaining:
 					}
@@ -372,10 +385,7 @@ func (m *Manager) wrapStreamResultWithCancel(ctx context.Context, auth *Auth, pr
 				continue
 			}
 			if ok := emit(chunk); !ok {
-				if cancelAttempt != nil {
-					cancelAttempt()
-				}
-				discardStreamChunks(remaining)
+				stopForwarding()
 				return
 			}
 		}

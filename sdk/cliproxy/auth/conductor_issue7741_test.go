@@ -15,7 +15,8 @@ func TestIssue7741WrapStreamResultClosesOnCancellationDuringUpstreamStall(t *tes
 	remaining := make(chan cliproxyexecutor.StreamChunk)
 	t.Cleanup(func() { close(remaining) })
 
-	manager := NewManager(nil, nil, nil)
+	hook := newIssue7724ResultHook()
+	manager := NewManager(nil, nil, hook)
 	result := manager.wrapStreamResult(
 		ctx,
 		&Auth{ID: "issue7741-auth", Provider: "issue7741"},
@@ -56,5 +57,19 @@ func TestIssue7741WrapStreamResultClosesOnCancellationDuringUpstreamStall(t *tes
 		}
 	case <-time.After(time.Second):
 		t.Fatal("output did not close when context was canceled during upstream stall")
+	}
+
+	select {
+	case remaining <- cliproxyexecutor.StreamChunk{Err: claudeRequestScopedCancellation{}}:
+	case <-time.After(time.Second):
+		t.Fatal("upstream was not drained after cancellation")
+	}
+	select {
+	case result := <-hook.results:
+		if result.Success || result.Error == nil || result.Error.Code != requestScopedErrorCode {
+			t.Fatalf("late result = %#v, want request-scoped failure", result)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("late upstream failure was not recorded")
 	}
 }

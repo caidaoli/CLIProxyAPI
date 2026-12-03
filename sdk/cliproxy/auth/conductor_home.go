@@ -1676,13 +1676,20 @@ func (m *Manager) findAllAntigravityCreditsCandidateAuths(ctx context.Context, r
 		}
 		pinnedAuthID = attemptedID
 	}
+	var preferredAuthID string
 	affinity, _ := m.Selector().(*SessionAffinitySelector)
-	if affinity != nil && affinity.rebindNeverForModel(selectionModel) {
-		if boundAuthID, present := affinity.peekRequestBinding([]string{"antigravity"}, selectionModel, opts); present {
-			if boundAuthID == "" || (pinnedAuthID != "" && pinnedAuthID != boundAuthID) {
-				return nil, nil
+	if affinity != nil {
+		if affinity.rebindNeverForModel(selectionModel) {
+			if boundAuthID, present := affinity.peekRequestBinding([]string{"antigravity"}, selectionModel, opts); present {
+				if boundAuthID == "" || (pinnedAuthID != "" && pinnedAuthID != boundAuthID) {
+					return nil, nil
+				}
+				pinnedAuthID = boundAuthID
 			}
-			pinnedAuthID = boundAuthID
+		} else if pinnedAuthID == "" {
+			if boundAuthID, present := affinity.peekRequestBinding([]string{"antigravity"}, selectionModel, opts); present && boundAuthID != "" {
+				preferredAuthID = boundAuthID
+			}
 		}
 	}
 	var candidates []creditsCandidateEntry
@@ -1760,7 +1767,18 @@ func (m *Manager) findAllAntigravityCreditsCandidateAuths(ctx context.Context, r
 	}
 	slices.SortFunc(known, byPriority)
 	slices.SortFunc(unknown, byPriority)
-	return append(known, unknown...), nil
+	ordered := append(known, unknown...)
+	if preferredAuthID != "" {
+		i := slices.IndexFunc(ordered, func(candidate creditsCandidateEntry) bool {
+			return candidate.auth.ID == preferredAuthID
+		})
+		if i > 0 {
+			preferred := ordered[i]
+			ordered = slices.Delete(ordered, i, i+1)
+			ordered = slices.Insert(ordered, 0, preferred)
+		}
+	}
+	return ordered, nil
 }
 
 type creditsCandidateEntry struct {

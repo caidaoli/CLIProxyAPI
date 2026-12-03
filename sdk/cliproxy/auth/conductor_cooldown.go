@@ -189,7 +189,7 @@ func (m *Manager) setConfigSnapshotLocked(cfg *internalconfig.Config) bool {
 		m.homeSessionAliases.clear()
 	}
 	m.runtimeConfig.Store(cfg)
-	if skipAntigravityTOSRefreshEnabled(previousCfg) != skipAntigravityTOSRefreshEnabled(cfg) {
+	if skipAntigravityTOSRefreshEnabled(previousCfg) != skipAntigravityTOSRefreshEnabled(cfg) || antigravityRefreshSettings(previousCfg) != antigravityRefreshSettings(cfg) {
 		m.rescheduleAntigravityRefreshLoop()
 	}
 	clearedCooldownAuthIDs := m.clearDisabledCooldownStates(cfg)
@@ -300,6 +300,126 @@ func (m *Manager) cooldownDisabledForAuth(auth *Auth) bool {
 	return quotaCooldownDisabledForAuthWithConfig(auth, cfg)
 }
 
+func (m *Manager) devinModelLevelCoolingEnabled() bool {
+	if m == nil {
+		return false
+	}
+	cfg, _ := m.runtimeConfig.Load().(*internalconfig.Config)
+	return cfg != nil && cfg.Devin.ModelLevelCooling
+}
+
+func (m *Manager) applyAuthRegistryProjections(snapshot *Auth, now time.Time) {
+	if m == nil || snapshot == nil || strings.TrimSpace(snapshot.ID) == "" {
+		return
+	}
+	reg := registry.GetGlobalRegistry()
+	supportedModels, regEpoch := reg.GetModelsAndEpochForClient(snapshot.ID)
+	if len(supportedModels) == 0 {
+		return
+	}
+	projections := make([]registry.ClientModelProjection, 0, len(supportedModels))
+	for _, sm := range supportedModels {
+		if sm == nil || strings.TrimSpace(sm.ID) == "" {
+			continue
+		}
+		projections = append(projections, m.clientModelProjectionForAuth(snapshot, sm.ID, now))
+	}
+	if len(projections) > 0 {
+		reg.ApplyClientModelProjections(snapshot.ID, regEpoch, snapshot.Generation, projections)
+	}
+}
+
+// rescopeDevinCredentialQuotaForModelCooling converts an active Devin
+// credential-wide quota cooldown into model-scoped cooldowns when
+// devin.model-level-cooling is enabled (issue #8682). Models whose own error
+// reported Devin daily/weekly quota exhaustion retain their model-level
+// cooldown; propagated sibling blocks reinstate any live independent shadow or
+// release immediately so unmetered models are not stuck behind a stale wrap.
+func rescopeDevinCredentialQuotaForModelCooling(auth *Auth, now time.Time) bool {
+	if auth == nil || !strings.EqualFold(strings.TrimSpace(auth.Provider), "devin") {
+		return false
+	}
+	if auth.Disabled || auth.Status == StatusDisabled || hasUnauthorizedAuthFailure(auth) {
+		return false
+	}
+	if !auth.Quota.Exceeded || strings.TrimSpace(auth.Quota.Reason) != "credential_quota" || !auth.Quota.NextRecoverAt.After(now) {
+		return false
+	}
+	seedInitialForceCooldownDeadlines(auth)
+	if effectiveCredQuotaForceUntil(auth).After(now) {
+		return false
+	}
+	existing := auth.Clone()
+	applyCooldownFields(&auth.Quota, QuotaState{})
+	for _, state := range auth.ModelStates {
+		if state == nil {
+			continue
+		}
+		reason := strings.TrimSpace(state.Quota.Reason)
+		if state.Quota.Exceeded && (reason == "quota" || reason == "credential_quota") && state.Quota.NextRecoverAt.After(now) &&
+			isDevinQuotaExhaustionMessage(devinStateErrorText(state)) {
+			state.Quota.Reason = "quota"
+			state.credentialQuotaPropagated = false
+			if state.credentialQuotaShadow != nil && !isModelStateActiveCooldown(state.credentialQuotaShadow, now) {
+				state.credentialQuotaShadow = nil
+			}
+			state.UpdatedAt = now
+			continue
+		}
+		if !state.credentialQuotaPropagated && reason != "credential_quota" {
+			continue
+		}
+		if shadow := state.credentialQuotaShadow; shadow != nil && isModelStateActiveCooldown(shadow, now) {
+			preservedSeq := shadow.cooldownRecordedSeq
+			*state = *shadow.cloneShallow()
+			state.cooldownRecordedSeq = preservedSeq
+			state.credentialQuotaPropagated = false
+			state.credentialQuotaShadow = nil
+			state.UpdatedAt = now
+			continue
+		}
+		resetModelState(state, now)
+	}
+	independentForce := effectiveAuthForceUntil(existing)
+	auth.credQuotaForceUntil = time.Time{}
+	auth.forceCooldownSeeded = true
+	if independentForce.After(now) {
+		auth.forceCooldownUntil = independentForce
+		auth.Unavailable = true
+		auth.NextRetryAfter = independentForce
+		auth.Status = StatusError
+		if isForceCooldownError(existing.LastError) {
+			auth.LastError = cloneError(existing.LastError)
+			auth.StatusMessage = existing.StatusMessage
+		} else {
+			auth.LastError = nil
+			auth.StatusMessage = ErrorCodeForceCooldown
+		}
+	} else {
+		auth.forceCooldownUntil = time.Time{}
+		auth.Status = StatusActive
+		auth.StatusMessage = ""
+		auth.LastError = nil
+		auth.Unavailable = false
+		auth.NextRetryAfter = time.Time{}
+	}
+	if len(auth.ModelStates) > 0 {
+		updateAggregatedAvailability(auth, now)
+		if auth.Unavailable && auth.Status == StatusActive {
+			auth.Status = StatusError
+		}
+	} else if auth.credentialRetryAfter.After(now) {
+		auth.Unavailable = true
+		if auth.NextRetryAfter.Before(auth.credentialRetryAfter) {
+			auth.NextRetryAfter = auth.credentialRetryAfter
+		}
+		auth.Status = StatusError
+	}
+	auth.Generation++
+	auth.UpdatedAt = now
+	return true
+}
+
 func (m *Manager) clearDisabledCooldownStates(cfg *internalconfig.Config) []string {
 	if m == nil {
 		return nil
@@ -307,24 +427,30 @@ func (m *Manager) clearDisabledCooldownStates(cfg *internalconfig.Config) []stri
 	now := time.Now()
 	snapshots := make([]*Auth, 0)
 	authIDs := make([]string, 0)
+	devinRescoped := make([]*Auth, 0)
 	m.mu.Lock()
 	for _, auth := range m.auths {
 		if auth == nil {
 			continue
 		}
 		isDisabled := auth.Disabled || auth.Status == StatusDisabled
-		if !isDisabled && !quotaCooldownDisabledForAuthWithConfig(auth, cfg) {
-			continue
-		}
 		var cleared bool
+		var rescoped bool
 		if isDisabled {
 			cleared = clearCooldownStateForAuth(auth, now)
-		} else {
+		} else if quotaCooldownDisabledForAuthWithConfig(auth, cfg) {
 			cleared = clearDisabledCooldownStateForAuth(auth, now)
+		} else if cfg != nil && cfg.Devin.ModelLevelCooling {
+			rescoped = rescopeDevinCredentialQuotaForModelCooling(auth, now)
+			cleared = rescoped
 		}
 		if cleared {
-			snapshots = append(snapshots, auth.Clone())
+			snap := auth.Clone()
+			snapshots = append(snapshots, snap)
 			authIDs = append(authIDs, auth.ID)
+			if rescoped {
+				devinRescoped = append(devinRescoped, snap)
+			}
 		}
 	}
 	m.mu.Unlock()
@@ -333,6 +459,9 @@ func (m *Manager) clearDisabledCooldownStates(cfg *internalconfig.Config) []stri
 		for _, snapshot := range snapshots {
 			m.scheduler.upsertAuth(snapshot)
 		}
+	}
+	for _, snapshot := range devinRescoped {
+		m.applyAuthRegistryProjections(snapshot, now)
 	}
 	return authIDs
 }
@@ -388,18 +517,28 @@ func (m *Manager) PrepareCooldownRestore(ctx context.Context) error {
 	m.cooldownRestoreVersion = storeVersion
 	now := time.Now()
 	schedulerSnapshots := make([]*Auth, 0, len(m.auths))
+	var rescopedDevin []*Auth
 	for _, auth := range m.auths {
-		m.applyPendingCooldownRestoreLocked(auth, now)
+		restored := m.applyPendingCooldownRestoreLocked(auth, now)
+		rescoped := restored && m.devinModelLevelCoolingEnabled() && !m.cooldownDisabledForAuth(auth) &&
+			rescopeDevinCredentialQuotaForModelCooling(auth, now)
 		if len(m.cooldownStateRecordsForAuthLocked(auth, now)) > 0 {
 			m.cooldownRestoreIDs[auth.ID] = struct{}{}
 		}
-		schedulerSnapshots = append(schedulerSnapshots, auth.Clone())
+		snapshot := auth.Clone()
+		schedulerSnapshots = append(schedulerSnapshots, snapshot)
+		if rescoped {
+			rescopedDevin = append(rescopedDevin, snapshot)
+		}
 	}
 	m.mu.Unlock()
 	if m.scheduler != nil {
 		for _, auth := range schedulerSnapshots {
 			m.scheduler.upsertAuth(auth)
 		}
+	}
+	for _, snapshot := range rescopedDevin {
+		m.applyAuthRegistryProjections(snapshot, now)
 	}
 	return nil
 }
@@ -695,7 +834,7 @@ func restoreCooldownRecord(auth *Auth, record CooldownStateRecord, now time.Time
 		state.Unavailable = true
 		state.Status = StatusError
 	} else if isWrappedRecord {
-		state.credentialQuotaPropagated = true
+		state.credentialQuotaPropagated = record.CredentialQuotaPropagated || strings.TrimSpace(quota.Reason) == "credential_quota"
 		var restoredShadow *ModelState
 		if record.IndependentState != nil {
 			restoredShadow = record.IndependentState.cloneShallow()
@@ -744,29 +883,31 @@ func (m *Manager) restoreCooldownRecordLocked(record CooldownStateRecord, now ti
 	return restoreCooldownRecord(auth, record, now, m.cooldownDisabledForAuth(auth))
 }
 
-func (m *Manager) applyPendingCooldownRestoreLocked(auth *Auth, now time.Time) {
+func (m *Manager) applyPendingCooldownRestoreLocked(auth *Auth, now time.Time) bool {
 	if auth == nil || auth.ID == "" || m.pendingCooldownRestore == nil {
-		return
+		return false
 	}
 	records, ok := m.pendingCooldownRestore[auth.ID]
 	if !ok {
-		return
+		return false
 	}
 	delete(m.pendingCooldownRestore, auth.ID)
 	disabled := m.cooldownDisabledForAuth(auth)
+	var restored bool
 	for _, record := range records {
 		if strings.TrimSpace(record.Model) != "" {
-			restoreCooldownRecord(auth, record, now, disabled)
+			restored = restoreCooldownRecord(auth, record, now, disabled) || restored
 		}
 	}
 	for _, record := range records {
 		if strings.TrimSpace(record.Model) == "" {
-			restoreCooldownRecord(auth, record, now, disabled)
+			restored = restoreCooldownRecord(auth, record, now, disabled) || restored
 		}
 	}
 	if disabled {
 		clearDisabledCooldownStateForAuth(auth, now)
 	}
+	return restored
 }
 
 func isForceCooldownError(err *Error) bool {
@@ -2087,6 +2228,13 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 					if result.Error != nil && result.Error.Code == ErrorCodeForceCooldown {
 						disableCooling = false
 					}
+					if result.CredentialScope && m.devinModelLevelCoolingEnabled() &&
+						strings.EqualFold(strings.TrimSpace(auth.Provider), "devin") &&
+						statusCodeFromResult(result.Error) == http.StatusTooManyRequests &&
+						!isForceCooldownError(result.Error) &&
+						result.Error != nil && isDevinQuotaExhaustionMessage(result.Error.Message) {
+						result.CredentialScope = false
+					}
 					state := ensureModelState(auth, modelKey)
 					modelState = state
 					// Normalize a naturally expired credential-quota wrap before
@@ -2310,7 +2458,24 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 							// report must not erase an existing independent layer: it only
 							// refreshes the propagated outer layer.
 							if !result.CredentialScope {
-								state.credentialQuotaShadow = nil
+								if !disableCooling && strings.EqualFold(strings.TrimSpace(auth.Provider), "devin") &&
+									result.Error != nil && isDevinQuotaExhaustionMessage(result.Error.Message) {
+									if state.credentialQuotaShadow != nil && isModelStateActiveCooldown(state.credentialQuotaShadow, now) {
+										// Keep the existing active independent layer beneath repeated quota reports.
+									} else if prevModelRetryAfter.After(now) && !isDevinQuotaExhaustionMessage(devinStateErrorText(savedOuterState)) {
+										preserved := savedOuterState.cloneShallow()
+										preserved.NextRetryAfter = prevModelRetryAfter
+										preserved.Unavailable = true
+										preserved.Status = StatusError
+										preserved.credentialQuotaPropagated = false
+										preserved.credentialQuotaShadow = nil
+										state.credentialQuotaShadow = preserved
+									} else {
+										state.credentialQuotaShadow = nil
+									}
+								} else {
+									state.credentialQuotaShadow = nil
+								}
 							} else if !disableCooling && !state.credentialQuotaPropagated && savedOuterState.Quota.Reason != "credential_quota" {
 								// First wrap of the reporting model: preserve any live prior
 								// own block (including an ordinary model-scoped 429, which
@@ -4719,6 +4884,23 @@ func isTOSViolationResultError(err *Error) bool {
 	}
 	return statusCodeFromResult(err) == http.StatusForbidden &&
 		strings.EqualFold(strings.TrimSpace(err.Code), "tos_violation")
+}
+
+type antigravityRefreshPolicy struct{ mode, lead string }
+
+func antigravityRefreshSettings(cfg *internalconfig.Config) antigravityRefreshPolicy {
+	if cfg == nil {
+		return antigravityRefreshPolicy{}
+	}
+	return antigravityRefreshPolicy{cfg.Antigravity.RefreshMode, cfg.Antigravity.RefreshLead}
+}
+
+func (m *Manager) antigravityRefreshPolicy(auth *Auth) antigravityRefreshPolicy {
+	if m == nil || auth == nil || !strings.EqualFold(auth.Provider, "antigravity") {
+		return antigravityRefreshPolicy{}
+	}
+	cfg, _ := m.runtimeConfig.Load().(*internalconfig.Config)
+	return antigravityRefreshSettings(cfg)
 }
 
 func skipAntigravityTOSRefreshEnabled(cfg *internalconfig.Config) bool {

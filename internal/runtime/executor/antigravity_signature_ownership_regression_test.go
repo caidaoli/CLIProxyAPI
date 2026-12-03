@@ -320,7 +320,9 @@ func TestAntigravityResponsesResumeScrubsUnverifiedThoughtSignatures(t *testing.
 	t.Run("systemInstruction_incoming_unverified_scrubbed_but_post_finalize_override_rejected", func(t *testing.T) {
 		cache.ClearAntigravityCredentialSignatures()
 		var captured []byte
+		var upstreamCalls atomic.Int32
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			upstreamCalls.Add(1)
 			body, errRead := io.ReadAll(r.Body)
 			if errRead != nil {
 				t.Errorf("read request body: %v", errRead)
@@ -328,6 +330,10 @@ func TestAntigravityResponsesResumeScrubsUnverifiedThoughtSignatures(t *testing.
 			}
 			captured = body
 			w.Header().Set("Content-Type", "application/json")
+			if strings.Contains(r.URL.Path, "countTokens") {
+				_, _ = w.Write([]byte(`{"totalTokens":42}`))
+				return
+			}
 			_, _ = w.Write([]byte(`{"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}]}}`))
 		}))
 		defer server.Close()
@@ -359,6 +365,15 @@ func TestAntigravityResponsesResumeScrubsUnverifiedThoughtSignatures(t *testing.
 		if _, errOverride := overrideExec.Execute(t.Context(), auth, cliproxyexecutor.Request{Model: "gemini-4-carbon-high", Payload: cleanPayload}, cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatAntigravity, ResponseFormat: sdktranslator.FormatAntigravity, OriginalRequest: cleanPayload}); errOverride == nil {
 			t.Fatal("payload override injecting unverified systemInstruction signature was not rejected")
 		}
+		callsBeforeCT := upstreamCalls.Load()
+		if _, errOverrideCT := overrideExec.CountTokens(t.Context(), auth, cliproxyexecutor.Request{Model: "gemini-4-carbon-high", Payload: cleanPayload}, cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatAntigravity, ResponseFormat: sdktranslator.FormatAntigravity, OriginalRequest: cleanPayload}); errOverrideCT == nil {
+			t.Fatal("CountTokens payload override injecting unverified systemInstruction signature was not rejected")
+		} else if !strings.Contains(errOverrideCT.Error(), "Antigravity thought signature ownership could not be verified") {
+			t.Fatalf("CountTokens payload override returned unexpected error: %v", errOverrideCT)
+		}
+		if gotCalls := upstreamCalls.Load(); gotCalls != callsBeforeCT {
+			t.Fatalf("CountTokens payload override unexpectedly reached upstream (%d -> %d calls)", callsBeforeCT, gotCalls)
+		}
 	})
 }
 
@@ -373,9 +388,9 @@ func TestAntigravityReplayHitWithExpiredOwnershipScrubsReplayedSignature(t *test
 	replayedSig := issue4959GeminiThoughtSignature()
 	sentinel := internalsignature.GeminiSkipThoughtSignatureValidator
 
-	for _, name := range []string{"execute", "stream", "count_tokens"} {
-		t.Run(name, func(t *testing.T) {
-			streaming := name == "stream"
+	for _, mode := range []string{"execute", "stream", "count_tokens"} {
+		t.Run(mode, func(t *testing.T) {
+			streaming := mode == "stream"
 			cache.ClearAntigravityCredentialSignatures()
 			cache.ClearAntigravityReasoningReplayCache()
 
@@ -427,10 +442,10 @@ func TestAntigravityReplayHitWithExpiredOwnershipScrubsReplayedSignature(t *test
 			}
 
 			auth := testAntigravityAuth(server.URL)
-			auth.ID = "replay-expired-owner-" + name
+			auth.ID = "replay-expired-owner-" + mode
 			auth.Metadata["project_id"] = "project-replay"
 			exec := NewAntigravityExecutor(&config.Config{})
-			headers := http.Header{"Session_id": []string{"sess-replay-expired-" + name}}
+			headers := http.Header{"Session_id": []string{"sess-replay-expired-" + mode}}
 
 			turn1Payload := []byte(`{"model":"gemini-4-carbon-high","input":[{"role":"user","content":[{"type":"input_text","text":"read a.txt"}]}]}`)
 			turn1Opts := cliproxyexecutor.Options{
@@ -465,7 +480,7 @@ func TestAntigravityReplayHitWithExpiredOwnershipScrubsReplayedSignature(t *test
 				OriginalRequest: turn2Payload,
 			}
 			turn2Req := cliproxyexecutor.Request{Model: "gemini-4-carbon-high", Payload: turn2Payload}
-			if name == "count_tokens" {
+			if mode == "count_tokens" {
 				if _, errCount := exec.CountTokens(t.Context(), auth, turn2Req, turn2Opts); errCount != nil {
 					t.Fatalf("turn 2 CountTokens() failed before expiring signature ownership: %v", errCount)
 				}
@@ -479,7 +494,7 @@ func TestAntigravityReplayHitWithExpiredOwnershipScrubsReplayedSignature(t *test
 			// Expire only the signature ownership lease while keeping the reasoning replay cache live.
 			cache.ClearAntigravityCredentialSignatures()
 
-			switch name {
+			switch mode {
 			case "stream":
 				stream, errStream := exec.ExecuteStream(t.Context(), auth, turn2Req, turn2Opts)
 				if errStream != nil {
