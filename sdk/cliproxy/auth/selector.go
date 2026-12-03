@@ -1333,6 +1333,10 @@ func isAuthBlockedForModel(auth *Auth, model string, now time.Time) (bool, block
 }
 
 func isAuthBlockedForModelForRequest(ctx context.Context, auth *Auth, model string, now time.Time, clientHeaders ...http.Header) (bool, blockReason, time.Time) {
+	return isAuthBlockedForModelWithOptions(ctx, auth, model, now, false, clientHeaders...)
+}
+
+func isAuthBlockedForModelWithOptions(ctx context.Context, auth *Auth, model string, now time.Time, ignoreTokenExpiry bool, clientHeaders ...http.Header) (bool, blockReason, time.Time) {
 	if auth == nil {
 		return true, blockReasonOther, time.Time{}
 	}
@@ -1345,8 +1349,10 @@ func isAuthBlockedForModelForRequest(ctx context.Context, auth *Auth, model stri
 	if hasUnauthorizedAuthFailure(auth) {
 		return true, blockReasonOther, time.Time{}
 	}
-	if exp, ok := auth.AccessTokenExpirationTimeForRequest(ctx, clientHeaders...); ok && !exp.IsZero() && !exp.After(now) {
-		return true, blockReasonOther, time.Time{}
+	if !ignoreTokenExpiry {
+		if exp, ok := auth.AccessTokenExpirationTimeForRequest(ctx, clientHeaders...); ok && !exp.IsZero() && !exp.After(now) {
+			return true, blockReasonOther, time.Time{}
+		}
 	}
 	if authForce := effectiveAuthForceUntil(auth); authForce.After(now) && auth.NextRetryAfter.After(now) {
 		next := authForce

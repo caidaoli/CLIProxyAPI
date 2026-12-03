@@ -867,7 +867,7 @@ func (e *KimiExecutor) executeResponsesStream(ctx context.Context, auth *cliprox
 			trimmedLine := bytes.TrimSpace(line)
 			isBlankLine := len(trimmedLine) == 0
 			// Expanded apply_patch events carry a complete SSE frame in one chunk.
-			frameComplete := isBlankLine || bytes.HasSuffix(line, []byte("\n\n"))
+			frameComplete := isBlankLine || bytes.HasSuffix(line, []byte("\n\n")) || bytes.HasSuffix(line, []byte("\r\n\r\n"))
 			isTerminalFrame := false
 			isFailureFrame := false
 			var failErr statusErr
