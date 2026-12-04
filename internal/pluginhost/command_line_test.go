@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"flag"
+	"os"
 	"path/filepath"
 	"testing"
 
+	"github.com/MoeForge/moego/json"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	sdkAuth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
@@ -168,6 +170,136 @@ func TestExecuteCommandLinePersistsReturnedAuths(t *testing.T) {
 	}
 	if store.paths[0] != filepath.Join(authDir, "sample-provider.json") {
 		t.Fatalf("saved path = %q, want auth dir path", store.paths[0])
+	}
+}
+
+func TestExecuteCommandLinePersistsAuthWithEmptyFileNameAsJSON(t *testing.T) {
+	authDir := t.TempDir()
+	store := &commandLineAuthStore{}
+	origStore := sdkAuth.GetTokenStore()
+	sdkAuth.RegisterTokenStore(store)
+	defer sdkAuth.RegisterTokenStore(origStore)
+
+	flagSet := flag.NewFlagSet("test", flag.ContinueOnError)
+	flagSet.SetOutput(&bytes.Buffer{})
+	plugin := &commandLinePluginDouble{
+		flags: []pluginapi.CommandLineFlag{{
+			Name: "plugin-login",
+			Type: "bool",
+		}},
+		response: pluginapi.CommandLineExecutionResponse{
+			Auths: []pluginapi.AuthData{{
+				Provider:    "xiaoyiwork",
+				ID:          "step-4dfe33e3",
+				FileName:    "",
+				StorageJSON: []byte(`{"type":"xiaoyiwork","access_token":"secret"}`),
+			}},
+		},
+	}
+	host := newHostWithRecords(capabilityRecord{
+		id:     "xiaoyiwork",
+		plugin: pluginapi.Plugin{Capabilities: pluginapi.Capabilities{CommandLinePlugin: plugin}},
+	})
+	host.runtimeConfig = &config.Config{AuthDir: authDir}
+	host.RegisterCommandLineFlags(context.Background(), flagSet)
+
+	if errParse := flagSet.Parse([]string{"-plugin-login"}); errParse != nil {
+		t.Fatalf("Parse() error = %v", errParse)
+	}
+	exitCode, handled := host.ExecuteCommandLine(context.Background(), "cliproxy", []string{"-plugin-login"}, "/tmp/config.yaml", flagSet)
+	if !handled || exitCode != 0 {
+		t.Fatalf("ExecuteCommandLine() = (%d, %v), want (0, true)", exitCode, handled)
+	}
+	if len(store.saved) != 1 {
+		t.Fatalf("saved auths = %d, want 1", len(store.saved))
+	}
+	if store.saved[0].FileName != "step-4dfe33e3.json" {
+		t.Fatalf("saved FileName = %q, want step-4dfe33e3.json", store.saved[0].FileName)
+	}
+	if store.paths[0] != filepath.Join(authDir, "step-4dfe33e3.json") {
+		t.Fatalf("saved path = %q, want %q", store.paths[0], filepath.Join(authDir, "step-4dfe33e3.json"))
+	}
+}
+
+func TestExecuteCommandLinePreservesStoredAuthSettings(t *testing.T) {
+	const authID = "sample-account"
+	const legacyJSON = `{"type":"xiaoyiwork","disabled":true,"proxy_url":"http://localhost:8888","access_token":"old-token"}`
+	const freshJSON = `{"type":"xiaoyiwork","access_token":"fresh-token"}`
+	for _, tt := range []struct {
+		name          string
+		canonicalName string
+		canonicalJSON string
+		wantProxyURL  string
+	}{
+		{
+			name:          "legacy file only",
+			canonicalName: authID + ".json",
+			wantProxyURL:  "http://localhost:8888",
+		},
+		{
+			name:          "reuse canonical file",
+			canonicalName: "xiaoyiwork-" + authID + ".json",
+			canonicalJSON: `{"type":"xiaoyiwork","uid":"sample-account","proxy_url":"http://localhost:9999","access_token":"canonical-token"}`,
+			wantProxyURL:  "http://localhost:9999",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			authDir := t.TempDir()
+			legacyPath := filepath.Join(authDir, authID)
+			canonicalPath := filepath.Join(authDir, tt.canonicalName)
+			if errWrite := os.WriteFile(legacyPath, []byte(legacyJSON), 0o600); errWrite != nil {
+				t.Fatalf("seed legacy auth: %v", errWrite)
+			}
+			if tt.canonicalJSON != "" {
+				if errWrite := os.WriteFile(canonicalPath, []byte(tt.canonicalJSON), 0o600); errWrite != nil {
+					t.Fatalf("seed canonical auth: %v", errWrite)
+				}
+			}
+			origStore := sdkAuth.GetTokenStore()
+			sdkAuth.RegisterTokenStore(sdkAuth.NewFileTokenStore())
+			t.Cleanup(func() { sdkAuth.RegisterTokenStore(origStore) })
+
+			plugin := &commandLinePluginDouble{
+				flags: []pluginapi.CommandLineFlag{{Name: "plugin-login", Type: "bool"}},
+				response: pluginapi.CommandLineExecutionResponse{
+					Auths: []pluginapi.AuthData{{Provider: "xiaoyiwork", ID: authID, StorageJSON: []byte(freshJSON)}},
+				},
+			}
+			host := newHostWithRecords(capabilityRecord{
+				id:     "xiaoyiwork",
+				plugin: pluginapi.Plugin{Capabilities: pluginapi.Capabilities{CommandLinePlugin: plugin}},
+			})
+			host.runtimeConfig = &config.Config{AuthDir: authDir}
+			ctx := context.Background()
+			flagSet := flag.NewFlagSet("test", flag.ContinueOnError)
+			host.RegisterCommandLineFlags(ctx, flagSet)
+			args := []string{"-plugin-login"}
+			if errParse := flagSet.Parse(args); errParse != nil {
+				t.Fatalf("Parse() error = %v", errParse)
+			}
+			if exitCode, handled := host.ExecuteCommandLine(ctx, "cliproxy", args, "/tmp/config.yaml", flagSet); !handled || exitCode != 0 {
+				t.Fatalf("ExecuteCommandLine() = (%d, %v), want (0, true)", exitCode, handled)
+			}
+
+			raw, errRead := os.ReadFile(canonicalPath)
+			if errRead != nil {
+				t.Fatalf("read canonical auth: %v", errRead)
+			}
+			var saved struct {
+				Disabled    bool   `json:"disabled"`
+				ProxyURL    string `json:"proxy_url"`
+				AccessToken string `json:"access_token"`
+			}
+			if errUnmarshal := json.Unmarshal(raw, &saved); errUnmarshal != nil {
+				t.Fatalf("decode canonical auth: %v", errUnmarshal)
+			}
+			if !saved.Disabled || saved.ProxyURL != tt.wantProxyURL || saved.AccessToken != "fresh-token" {
+				t.Errorf("saved auth = %+v, want disabled, proxy_url %q, and fresh token", saved, tt.wantProxyURL)
+			}
+			if _, errStat := os.Stat(legacyPath); !os.IsNotExist(errStat) {
+				t.Errorf("legacy file remained after migration, stat err = %v", errStat)
+			}
+		})
 	}
 }
 

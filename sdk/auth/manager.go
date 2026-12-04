@@ -3,11 +3,9 @@ package auth
 import (
 	"context"
 	"fmt"
-	"os"
 	"path/filepath"
 	"strings"
 
-	"github.com/MoeForge/moego/json"
 	claudeauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/claude"
 	xaiauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/xai"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
@@ -88,18 +86,13 @@ func (m *Manager) Login(ctx context.Context, provider string, cfg *config.Config
 			dirSetter.SetBaseDir(cfg.AuthDir)
 		}
 		if strings.TrimSpace(cfg.AuthDir) != "" {
-			targetFile := record.FileName
+			targetFile := coreauth.EnsureAuthJSONFileName(strings.TrimSpace(record.FileName))
 			if targetFile == "" {
-				targetFile = record.ID
+				targetFile = coreauth.EnsureAuthJSONFileName(strings.TrimSpace(record.ID))
 			}
 			if targetFile != "" {
 				fullPath := filepath.Join(cfg.AuthDir, targetFile)
-				if raw, errRead := os.ReadFile(fullPath); errRead == nil && len(raw) > 0 {
-					var existingMap map[string]any
-					if errUnmarshal := json.Unmarshal(raw, &existingMap); errUnmarshal == nil && len(existingMap) > 0 {
-						coreauth.MergeExistingAuthMetadata(record, existingMap)
-					}
-				}
+				coreauth.MergeExistingAuthMetadata(record, coreauth.ReadPersistedAuthMetadata(record, fullPath, cfg.AuthDir))
 			}
 		}
 	}

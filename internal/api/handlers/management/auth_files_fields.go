@@ -1152,18 +1152,16 @@ func (h *Handler) mergeExistingAuthFileMetadata(record *coreauth.Auth) {
 			fullPath = strings.TrimSpace(record.Attributes[coreauth.AttributePath])
 		}
 		if fullPath == "" {
-			targetFile := record.FileName
+			targetFile := coreauth.EnsureAuthJSONFileName(strings.TrimSpace(record.FileName))
 			if targetFile == "" {
-				targetFile = record.ID
+				targetFile = coreauth.EnsureAuthJSONFileName(strings.TrimSpace(record.ID))
 			}
 			if targetFile != "" {
 				fullPath = filepath.Join(cfg.AuthDir, targetFile)
 			}
 		}
 		if fullPath != "" {
-			if raw, errRead := os.ReadFile(fullPath); errRead == nil && len(raw) > 0 {
-				_ = json.Unmarshal(raw, &existingMap)
-			}
+			existingMap = coreauth.ReadPersistedAuthMetadata(record, fullPath, cfg.AuthDir)
 		}
 	}
 
@@ -1202,7 +1200,7 @@ func isTargetedOAuthSave(ctx context.Context) bool {
 	return targeted
 }
 
-func (h *Handler) saveTokenRecord(ctx context.Context, record *coreauth.Auth) (string, error) {
+func (h *Handler) saveTokenRecord(ctx context.Context, record *coreauth.Auth, batchSaveContext ...context.Context) (string, error) {
 	if record == nil {
 		return "", fmt.Errorf("token record is nil")
 	}
@@ -1280,7 +1278,11 @@ func (h *Handler) saveTokenRecord(ctx context.Context, record *coreauth.Auth) (s
 			return "", fmt.Errorf("post-auth hook failed: %w", err)
 		}
 	}
-	savedPath, errSave := store.Save(coreauth.WithAuthCreationIntent(ctx), record)
+	saveCtx := ctx
+	if len(batchSaveContext) > 0 {
+		saveCtx = batchSaveContext[0]
+	}
+	savedPath, errSave := store.Save(coreauth.WithAuthCreationIntent(saveCtx), record)
 	if errSave != nil {
 		return savedPath, errSave
 	}

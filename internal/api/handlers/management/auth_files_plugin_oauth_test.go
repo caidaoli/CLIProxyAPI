@@ -18,6 +18,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/pluginhost"
+	sdkAuth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
@@ -84,6 +85,48 @@ func TestSavePluginLoginRecordsRollsBackSavedAuthsOnFailure(t *testing.T) {
 	}
 	if !store.deleted["geminicli.json"] || !store.deleted["geminicli-project-a.json"] {
 		t.Fatalf("deleted = %#v, want both saved auths rolled back", store.deleted)
+	}
+}
+
+func TestSavePluginLoginRecordsRollsBackLegacyExtensionlessMigration(t *testing.T) {
+	const legacyID = "legacy-account"
+	const secondID = "second-account"
+	const legacyJSON = `{"type":"xiaoyiwork","access_token":"old-token","note":"keep"}`
+	authDir := t.TempDir()
+	legacyPath := filepath.Join(authDir, legacyID)
+	canonicalPath := legacyPath + ".json"
+	if errWrite := os.WriteFile(legacyPath, []byte(legacyJSON), 0o600); errWrite != nil {
+		t.Fatalf("seed legacy auth file: %v", errWrite)
+	}
+
+	h := NewHandlerWithoutConfigFilePath(&config.Config{AuthDir: authDir}, nil)
+	h.tokenStore = sdkAuth.NewFileTokenStore()
+	errSecond := errors.New("second record rejected")
+	h.SetPostAuthHook(func(_ context.Context, record *coreauth.Auth) error {
+		if record.ID != secondID {
+			return nil
+		}
+		if _, errStat := os.Stat(canonicalPath); errStat != nil {
+			t.Fatalf("first record was not persisted before second save: %v", errStat)
+		}
+		return errSecond
+	})
+	records := pluginLoginPollAuths(pluginhost.New(), pluginapi.AuthLoginPollResponse{
+		Status: pluginapi.AuthLoginStatusSuccess,
+		Auths: []pluginapi.AuthData{
+			{ID: legacyID, Provider: "xiaoyiwork", StorageJSON: []byte(`{"type":"xiaoyiwork","access_token":"new-token"}`)},
+			{ID: secondID, Provider: "xiaoyiwork", StorageJSON: []byte(`{"type":"xiaoyiwork","access_token":"second-token"}`)},
+		},
+	})
+
+	if errSave := h.savePluginLoginRecords(context.Background(), records); !errors.Is(errSave, errSecond) {
+		t.Fatalf("savePluginLoginRecords() error = %v, want %v", errSave, errSecond)
+	}
+	if _, errStat := os.Stat(canonicalPath); !os.IsNotExist(errStat) {
+		t.Errorf("canonical file remained after rollback, stat err = %v", errStat)
+	}
+	if raw, errRead := os.ReadFile(legacyPath); errRead != nil || string(raw) != legacyJSON {
+		t.Fatalf("legacy auth file after rollback = %q (err = %v), want %q", raw, errRead, legacyJSON)
 	}
 }
 
@@ -1329,5 +1372,248 @@ func TestListPluginsExposesOAuthProviderEntriesWithFallbackAndSanitization(t *te
 		p.OAuthProviderEntries[1].Name != "OMC ZCode OAuth" ||
 		p.OAuthProviderEntries[1].Logo != "https://default.example/logo.svg?x=1&amp;y=2" {
 		t.Fatalf("entry[1] = %#v, want fallback to Metadata.Name and Metadata.Logo", p.OAuthProviderEntries[1])
+	}
+}
+
+func TestPluginOAuthLoginWithEmptyFileNamePersistsJSONAuthFile(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	authDir := t.TempDir()
+	pluginsDir := t.TempDir()
+	enabled := true
+	const bareID = "350086000118450207"
+	const wantFileName = bareID + ".json"
+
+	// Seed an existing canonical .json file with custom metadata to verify re-login
+	// merges metadata from the .json path instead of looking up an extensionless file.
+	wantPath := filepath.Join(authDir, wantFileName)
+	if errWrite := os.WriteFile(wantPath, []byte(`{"type":"xiaoyiwork","access_token":"old-tok","proxy_url":"http://127.0.0.1:8888"}`), 0o600); errWrite != nil {
+		t.Fatalf("seed existing auth file: %v", errWrite)
+	}
+
+	host := pluginhost.New()
+	host.RegisterPluginForTest("xiaoyiwork-oauth", pluginapi.Plugin{
+		Capabilities: pluginapi.Capabilities{
+			AuthProvider: &testAuthProvider{
+				identifier: "xiaoyiwork",
+				startLogin: func(_ context.Context, req pluginapi.AuthLoginStartRequest) (pluginapi.AuthLoginStartResponse, error) {
+					state := "state-xiaoyiwork-empty-filename"
+					t.Cleanup(func() { CancelOAuthSession(state) })
+					return pluginapi.AuthLoginStartResponse{
+						Provider:  req.Provider,
+						URL:       "https://xiaoyiwork.example/login",
+						State:     state,
+						ExpiresAt: time.Now().Add(time.Hour),
+					}, nil
+				},
+				pollLogin: func(_ context.Context, _ pluginapi.AuthLoginPollRequest) (pluginapi.AuthLoginPollResponse, error) {
+					return pluginapi.AuthLoginPollResponse{
+						Status: pluginapi.AuthLoginStatusSuccess,
+						Auth: pluginapi.AuthData{
+							Provider:    "xiaoyiwork",
+							ID:          bareID,
+							FileName:    "",
+							StorageJSON: []byte(`{"type":"xiaoyiwork","access_token":"new-tok"}`),
+							Metadata:    map[string]any{"type": "xiaoyiwork", "access_token": "new-tok"},
+						},
+					}, nil
+				},
+			},
+		},
+	})
+
+	manager := coreauth.NewManager(nil, nil, nil)
+	h := NewHandlerWithoutConfigFilePath(&config.Config{
+		AuthDir: authDir,
+		Port:    8317,
+		Plugins: config.PluginsConfig{
+			Enabled: true,
+			Dir:     pluginsDir,
+			Configs: map[string]config.PluginInstanceConfig{
+				"xiaoyiwork-oauth": {Enabled: &enabled},
+			},
+		},
+	}, manager)
+	h.SetPluginHost(host)
+
+	router := gin.New()
+	router.GET("/v8/management/oauth/auth-url", h.StartOAuthV8)
+	router.GET("/v8/management/get-auth-status", h.GetAuthStatus)
+	router.GET("/v8/management/auth-files", h.ListAuthFiles)
+
+	startRec := httptest.NewRecorder()
+	router.ServeHTTP(startRec, httptest.NewRequest(http.MethodGet, "/v8/management/oauth/auth-url?provider=xiaoyiwork", nil))
+	if startRec.Code != http.StatusOK {
+		t.Fatalf("StartOAuthV8 status=%d body=%s", startRec.Code, startRec.Body.String())
+	}
+	var startBody struct {
+		State string `json:"state"`
+	}
+	if errUnmarshal := json.Unmarshal(startRec.Body.Bytes(), &startBody); errUnmarshal != nil {
+		t.Fatalf("decode start payload: %v", errUnmarshal)
+	}
+
+	pollRec := httptest.NewRecorder()
+	router.ServeHTTP(pollRec, httptest.NewRequest(http.MethodGet, "/v8/management/get-auth-status?state="+startBody.State, nil))
+	if pollRec.Code != http.StatusOK || !strings.Contains(pollRec.Body.String(), `"status":"ok"`) {
+		t.Fatalf("GetAuthStatus status=%d body=%s, want ok", pollRec.Code, pollRec.Body.String())
+	}
+
+	if _, errStat := os.Stat(filepath.Join(authDir, bareID)); !os.IsNotExist(errStat) {
+		t.Fatalf("extensionless auth file %q must not be created, stat err=%v", bareID, errStat)
+	}
+	rawSaved, errRead := os.ReadFile(wantPath)
+	if errRead != nil {
+		t.Fatalf("read canonical json auth file %q: %v", wantPath, errRead)
+	}
+	if !strings.Contains(string(rawSaved), `"access_token":"new-tok"`) {
+		t.Fatalf("saved json file = %s, want updated access_token", string(rawSaved))
+	}
+	if !strings.Contains(string(rawSaved), `"proxy_url":"http://127.0.0.1:8888"`) {
+		t.Fatalf("saved json file = %s, want preserved proxy_url from existing .json file", string(rawSaved))
+	}
+
+	listRec := httptest.NewRecorder()
+	router.ServeHTTP(listRec, httptest.NewRequest(http.MethodGet, "/v8/management/auth-files", nil))
+	if listRec.Code != http.StatusOK {
+		t.Fatalf("ListAuthFiles status=%d body=%s", listRec.Code, listRec.Body.String())
+	}
+	var listBody struct {
+		Files []struct {
+			Name string `json:"name"`
+			Path string `json:"path"`
+		} `json:"files"`
+	}
+	if errUnmarshal := json.Unmarshal(listRec.Body.Bytes(), &listBody); errUnmarshal != nil {
+		t.Fatalf("decode auth-files list: %v", errUnmarshal)
+	}
+	if len(listBody.Files) != 1 || listBody.Files[0].Name != wantFileName || listBody.Files[0].Path != wantPath {
+		t.Fatalf("auth-files list = %#v, want 1 entry with name=%q path=%q", listBody.Files, wantFileName, wantPath)
+	}
+}
+
+func TestPluginOAuthLoginReusesPluginWrittenCanonicalFileAndCleansLegacyExtensionless(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	authDir := t.TempDir()
+	pluginsDir := t.TempDir()
+	enabled := true
+	const bareID = "350086000118450207"
+	const canonicalName = "xiaoyiwork-" + bareID + ".json"
+
+	// Simulate both pre-existing states from Issue #8725:
+	// 1) The plugin itself already wrote xiaoyiwork-<uid>.json without user custom proxy_url.
+	// 2) An older host version left an extensionless <uid> file holding user custom proxy_url.
+	canonicalPath := filepath.Join(authDir, canonicalName)
+	if errWrite := os.WriteFile(canonicalPath, []byte(`{"type":"xiaoyiwork","uid":"350086000118450207","access_token":"plugin-tok","note":"canonical-note"}`), 0o600); errWrite != nil {
+		t.Fatalf("seed canonical plugin file: %v", errWrite)
+	}
+	legacyPath := filepath.Join(authDir, bareID)
+	if errWrite := os.WriteFile(legacyPath, []byte(`{"type":"xiaoyiwork","access_token":"stale-legacy","proxy_url":"http://127.0.0.1:9999","note":"legacy-note"}`), 0o600); errWrite != nil {
+		t.Fatalf("seed legacy extensionless file: %v", errWrite)
+	}
+
+	host := pluginhost.New()
+	host.RegisterPluginForTest("xiaoyiwork-oauth", pluginapi.Plugin{
+		Capabilities: pluginapi.Capabilities{
+			AuthProvider: &testAuthProvider{
+				identifier: "xiaoyiwork",
+				startLogin: func(_ context.Context, req pluginapi.AuthLoginStartRequest) (pluginapi.AuthLoginStartResponse, error) {
+					state := "state-xiaoyiwork-canonical-reuse"
+					t.Cleanup(func() { CancelOAuthSession(state) })
+					return pluginapi.AuthLoginStartResponse{
+						Provider:  req.Provider,
+						URL:       "https://xiaoyiwork.example/login",
+						State:     state,
+						ExpiresAt: time.Now().Add(time.Hour),
+					}, nil
+				},
+				pollLogin: func(_ context.Context, _ pluginapi.AuthLoginPollRequest) (pluginapi.AuthLoginPollResponse, error) {
+					return pluginapi.AuthLoginPollResponse{
+						Status: pluginapi.AuthLoginStatusSuccess,
+						Auth: pluginapi.AuthData{
+							Provider:    "xiaoyiwork",
+							ID:          bareID,
+							FileName:    "",
+							StorageJSON: []byte(`{"type":"xiaoyiwork","uid":"350086000118450207","access_token":"fresh-tok"}`),
+							Metadata:    map[string]any{"type": "xiaoyiwork", "uid": bareID, "access_token": "fresh-tok"},
+						},
+					}, nil
+				},
+			},
+		},
+	})
+
+	manager := coreauth.NewManager(nil, nil, nil)
+	h := NewHandlerWithoutConfigFilePath(&config.Config{
+		AuthDir: authDir,
+		Port:    8317,
+		Plugins: config.PluginsConfig{
+			Enabled: true,
+			Dir:     pluginsDir,
+			Configs: map[string]config.PluginInstanceConfig{
+				"xiaoyiwork-oauth": {Enabled: &enabled},
+			},
+		},
+	}, manager)
+	h.SetPluginHost(host)
+
+	router := gin.New()
+	router.GET("/v8/management/oauth/auth-url", h.StartOAuthV8)
+	router.GET("/v8/management/get-auth-status", h.GetAuthStatus)
+	router.GET("/v8/management/auth-files", h.ListAuthFiles)
+
+	startRec := httptest.NewRecorder()
+	router.ServeHTTP(startRec, httptest.NewRequest(http.MethodGet, "/v8/management/oauth/auth-url?provider=xiaoyiwork", nil))
+	if startRec.Code != http.StatusOK {
+		t.Fatalf("StartOAuthV8 status=%d body=%s", startRec.Code, startRec.Body.String())
+	}
+	var startBody struct {
+		State string `json:"state"`
+	}
+	if errUnmarshal := json.Unmarshal(startRec.Body.Bytes(), &startBody); errUnmarshal != nil {
+		t.Fatalf("decode start payload: %v", errUnmarshal)
+	}
+
+	pollRec := httptest.NewRecorder()
+	router.ServeHTTP(pollRec, httptest.NewRequest(http.MethodGet, "/v8/management/get-auth-status?state="+startBody.State, nil))
+	if pollRec.Code != http.StatusOK || !strings.Contains(pollRec.Body.String(), `"status":"ok"`) {
+		t.Fatalf("GetAuthStatus status=%d body=%s, want ok", pollRec.Code, pollRec.Body.String())
+	}
+
+	// Only xiaoyiwork-<uid>.json should remain on disk; no duplicate <uid>.json or stale <uid>.
+	entries, errReadDir := os.ReadDir(authDir)
+	if errReadDir != nil {
+		t.Fatalf("ReadDir: %v", errReadDir)
+	}
+	if len(entries) != 1 || entries[0].Name() != canonicalName {
+		names := make([]string, 0, len(entries))
+		for _, entry := range entries {
+			names = append(names, entry.Name())
+		}
+		t.Fatalf("authDir entries = %v, want only [%s]", names, canonicalName)
+	}
+	rawSaved, errRead := os.ReadFile(canonicalPath)
+	if errRead != nil {
+		t.Fatalf("read canonical file: %v", errRead)
+	}
+	if !strings.Contains(string(rawSaved), `"access_token":"fresh-tok"`) || !strings.Contains(string(rawSaved), `"proxy_url":"http://127.0.0.1:9999"`) || !strings.Contains(string(rawSaved), `"note":"canonical-note"`) {
+		t.Fatalf("canonical file = %s, want fresh token, preserved legacy proxy_url, and canonical note precedence", string(rawSaved))
+	}
+
+	listRec := httptest.NewRecorder()
+	router.ServeHTTP(listRec, httptest.NewRequest(http.MethodGet, "/v8/management/auth-files", nil))
+	if listRec.Code != http.StatusOK {
+		t.Fatalf("ListAuthFiles status=%d body=%s", listRec.Code, listRec.Body.String())
+	}
+	var listBody struct {
+		Files []struct {
+			Name string `json:"name"`
+			Path string `json:"path"`
+		} `json:"files"`
+	}
+	if errUnmarshal := json.Unmarshal(listRec.Body.Bytes(), &listBody); errUnmarshal != nil {
+		t.Fatalf("decode auth-files list: %v", errUnmarshal)
+	}
+	if len(listBody.Files) != 1 || listBody.Files[0].Name != canonicalName || listBody.Files[0].Path != canonicalPath {
+		t.Fatalf("auth-files list = %#v, want single entry name=%q path=%q", listBody.Files, canonicalName, canonicalPath)
 	}
 }

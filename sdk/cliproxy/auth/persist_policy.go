@@ -11,6 +11,28 @@ type skipPersistContextKey struct{}
 type deferAPIKeyModelAliasRebuildContextKey struct{}
 type authMaterialReplacementContextKey struct{}
 type authCreationIntentContextKey struct{}
+type deferLegacyAuthCleanupContextKey struct{}
+
+// WithDeferredLegacyAuthCleanup lets sequential Store.Save calls collect cleanup
+// operations to run only after the batch has been persisted and registered.
+func WithDeferredLegacyAuthCleanup(ctx context.Context, collect func(func())) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, deferLegacyAuthCleanupContextKey{}, collect)
+}
+
+// DeferLegacyAuthCleanup registers cleanup with a batch save, when present.
+func DeferLegacyAuthCleanup(ctx context.Context, cleanup func()) bool {
+	if ctx == nil {
+		return false
+	}
+	collect, ok := ctx.Value(deferLegacyAuthCleanupContextKey{}).(func(func()))
+	if ok {
+		collect(cleanup)
+	}
+	return ok
+}
 
 // WithAuthCreationIntent returns a derived context that allows a token store to
 // create a missing disabled credential. It is intended only for the immediate

@@ -6,11 +6,13 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
 
 	sdkAuth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
+	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 	log "github.com/sirupsen/logrus"
 )
@@ -382,7 +384,15 @@ func (h *Host) persistCommandLineAuths(ctx context.Context, auths []pluginapi.Au
 		if record == nil {
 			return savedPaths, fmt.Errorf("pluginhost: command-line auth %d is invalid", index+1)
 		}
-		savedPath, errSave := store.Save(ctx, record)
+		coreauth.NormalizePluginPersistFileName(summary.AuthDir, record)
+		if summary.AuthDir != "" && strings.TrimSpace(record.Attributes[coreauth.AttributePath]) == "" && filepath.IsLocal(record.FileName) {
+			fullPath := filepath.Join(summary.AuthDir, record.FileName)
+			rel, errRel := filepath.Rel(evalAuthPathSymlinks(summary.AuthDir), evalAuthPathSymlinks(fullPath))
+			if isRelativeWithinAuthDir(rel, errRel) {
+				coreauth.MergeExistingAuthMetadata(record, coreauth.ReadPersistedAuthMetadata(record, fullPath, summary.AuthDir))
+			}
+		}
+		savedPath, errSave := store.Save(coreauth.WithAuthCreationIntent(ctx), record)
 		if errSave != nil {
 			return savedPaths, fmt.Errorf("pluginhost: save command-line auth %s: %w", record.ID, errSave)
 		}

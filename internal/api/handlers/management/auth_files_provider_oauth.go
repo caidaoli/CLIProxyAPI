@@ -494,7 +494,7 @@ func applyOAuthRecoveryTargetToRecord(target oauthRecoveryTarget, record *coreau
 	}
 	gotEmail, gotAccountID := authIdentityEmailAndAccountID(record)
 	gotOrgID := authIdentityOrganizationID(record)
-	candidateFileName := firstNonEmpty(strings.TrimSpace(record.FileName), strings.TrimSpace(record.ID))
+	candidateFileName := coreauth.EnsureAuthJSONFileName(firstNonEmpty(strings.TrimSpace(record.FileName), strings.TrimSpace(record.ID)))
 
 	if !matchesOAuthRecoveryTargetWithOrg(target, gotEmail, gotAccountID, gotOrgID, candidateFileName) {
 		return false
@@ -1483,6 +1483,10 @@ func (h *Handler) GetAuthStatus(c *gin.Context) {
 					return
 				}
 				records := pluginLoginPollAuthsWithProvider(host, provider, resp)
+				authDir := h.currentHandlerAuthDir()
+				for _, record := range records {
+					coreauth.NormalizePluginPersistFileName(authDir, record)
+				}
 				if len(records) == 0 {
 					FailOAuthSessionCommit(state, "Authentication failed")
 					c.JSON(http.StatusOK, gin.H{"status": "error", "error": "Authentication failed"})
@@ -1893,7 +1897,7 @@ func (h *Handler) candidatePluginRecordPath(record *coreauth.Auth) string {
 			return p
 		}
 	}
-	name := firstNonEmpty(strings.TrimSpace(record.FileName), strings.TrimSpace(record.ID))
+	name := coreauth.EnsureAuthJSONFileName(firstNonEmpty(strings.TrimSpace(record.FileName), strings.TrimSpace(record.ID)))
 	if name == "" {
 		return ""
 	}
@@ -1912,6 +1916,10 @@ func (h *Handler) savePluginLoginRecords(ctx context.Context, records []*coreaut
 		defer h.pluginLoginSaveMu.Unlock()
 	}
 	rollbacks := make([]savedPluginRecordRollback, 0, len(records))
+	var legacyCleanups []func()
+	saveCtx := coreauth.WithDeferredLegacyAuthCleanup(ctx, func(cleanup func()) {
+		legacyCleanups = append(legacyCleanups, cleanup)
+	})
 	for _, record := range records {
 		var rb savedPluginRecordRollback
 		candidatePath := h.candidatePluginRecordPath(record)
@@ -1947,7 +1955,7 @@ func (h *Handler) savePluginLoginRecords(ctx context.Context, records []*coreaut
 				}
 			}
 		}
-		savedPath, errSave := h.saveTokenRecord(ctx, record)
+		savedPath, errSave := h.saveTokenRecord(ctx, record, saveCtx)
 		rb.savedPath = strings.TrimSpace(savedPath)
 		rb.diskPath = firstNonEmpty(rb.savedPath, candidatePath)
 		rb.record = record
@@ -1963,6 +1971,9 @@ func (h *Handler) savePluginLoginRecords(ctx context.Context, records []*coreaut
 			h.rollbackSavedPluginLoginRecords(ctx, rollbacks)
 			return errSave
 		}
+	}
+	for _, cleanup := range legacyCleanups {
+		cleanup()
 	}
 	return nil
 }
