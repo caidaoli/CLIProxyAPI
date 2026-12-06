@@ -280,15 +280,15 @@ func (l *authAutoRefreshLoop) handleDueAuth(ctx context.Context, now time.Time, 
 		return
 	}
 	next, shouldSchedule := manager.nextRefreshCheckAt(now, auth, l.interval)
+	if !shouldSchedule {
+		l.remove(authID)
+		manager.mu.RUnlock()
+		return
+	}
 	shouldRefresh := manager.shouldRefresh(auth, now)
 	exec, _ := manager.executorLocked(executorKeyFromAuth(auth))
 	registrationEpoch := auth.RegistrationEpoch
 	manager.mu.RUnlock()
-
-	if !shouldSchedule {
-		l.remove(authID)
-		return
-	}
 
 	if !shouldRefresh {
 		if !next.After(now) {
@@ -312,7 +312,6 @@ func (l *authAutoRefreshLoop) handleDueAuth(ctx context.Context, now time.Time, 
 		manager.mu.RLock()
 		auth = manager.auths[authID]
 		next, shouldSchedule = manager.nextRefreshCheckAt(now, auth, l.interval)
-		manager.mu.RUnlock()
 		if shouldSchedule {
 			if !next.After(now) {
 				next = now.Add(l.interval)
@@ -321,6 +320,7 @@ func (l *authAutoRefreshLoop) handleDueAuth(ctx context.Context, now time.Time, 
 		} else {
 			l.remove(authID)
 		}
+		manager.mu.RUnlock()
 		return
 	}
 
@@ -348,13 +348,12 @@ func (l *authAutoRefreshLoop) applyDirty(now time.Time) {
 		l.manager.mu.RLock()
 		auth := l.manager.auths[authID]
 		next, ok := l.manager.nextRefreshCheckAt(now, auth, l.interval)
-		l.manager.mu.RUnlock()
-
-		if !ok {
+		if ok {
+			l.upsert(authID, next)
+		} else {
 			l.remove(authID)
-			continue
 		}
-		l.upsert(authID, next)
+		l.manager.mu.RUnlock()
 	}
 }
 
@@ -420,7 +419,7 @@ func nextRefreshCheckAt(now time.Time, auth *Auth, interval time.Duration, overr
 	if usesUpstreamXAIOAuthLifecycle(auth) {
 		terminal = hasUnauthorizedAuthFailure(auth)
 	}
-	if terminal || hasDisabledInvalidGrantFailure(auth) {
+	if terminal || hasDisabledInvalidGrantFailure(auth) || hasClaudeAccountOnHoldDisabled(auth) {
 		return time.Time{}, false
 	}
 

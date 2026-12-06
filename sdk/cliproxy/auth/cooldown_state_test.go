@@ -1059,7 +1059,9 @@ func TestManager_PrepareCooldownRestoreIgnoresReplacedStore(t *testing.T) {
 			case <-time.After(time.Second):
 				t.Fatal("PrepareCooldownRestore() did not start loading")
 			}
-			manager.SetCooldownStateStore(tc.replacement)
+			if swapped := manager.SwapCooldownStateStore(context.Background(), tc.replacement, false); !swapped {
+				t.Fatal("SwapCooldownStateStore() = false")
+			}
 			close(store.release)
 			if err := <-errPrepare; err != nil {
 				t.Fatalf("PrepareCooldownRestore() error = %v", err)

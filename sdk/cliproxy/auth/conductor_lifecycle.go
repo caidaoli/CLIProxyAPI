@@ -274,7 +274,7 @@ func (m *Manager) registerLocked(ctx context.Context, auth *Auth, releaseMutatio
 		m.mu.Lock()
 	}
 	_, deferCooldownCleanup := m.cooldownRestoreIDs[auth.ID]
-	m.applyPendingCooldownRestoreLocked(auth, now)
+	m.applyPendingCooldownRestoreLocked(auth, now, false)
 	cooldownStateChanged := normalizeModelStates(auth)
 	seedInitialForceCooldownDeadlines(auth)
 	if auth.Disabled || auth.Status == StatusDisabled {
@@ -683,8 +683,10 @@ func (m *Manager) updateInternalLocked(ctx context.Context, base, auth *Auth, mo
 			auth.quotaForceCooldownUntil = existing.quotaForceCooldownUntil
 			auth.credQuotaForceUntil = existing.credQuotaForceUntil
 			auth.credentialRetryAfter = existing.credentialRetryAfter
+			auth.authCredentialRebindUntil = existing.authCredentialRebindUntil
 			auth.nonAuthCredentialRetryAfter = existing.nonAuthCredentialRetryAfter
 			auth.nonAuthCredentialLastError = cloneError(existing.nonAuthCredentialLastError)
+			auth.nonAuthCredentialRebindUntil = existing.nonAuthCredentialRebindUntil
 			auth.nonQuotaCooldownUntil = existing.nonQuotaCooldownUntil
 			auth.forceCooldownSeeded = existing.forceCooldownSeeded
 		}
@@ -719,8 +721,10 @@ func (m *Manager) updateInternalLocked(ctx context.Context, base, auth *Auth, mo
 						auth.forceCooldownUntil = time.Time{}
 						auth.quotaForceCooldownUntil = time.Time{}
 						auth.credentialRetryAfter = time.Time{}
+						auth.authCredentialRebindUntil = time.Time{}
 						auth.nonAuthCredentialRetryAfter = time.Time{}
 						auth.nonAuthCredentialLastError = nil
+						auth.nonAuthCredentialRebindUntil = time.Time{}
 						auth.nonQuotaCooldownUntil = time.Time{}
 						auth.LastError = nil
 						auth.StatusMessage = ""
@@ -792,8 +796,10 @@ func (m *Manager) updateInternalLocked(ctx context.Context, base, auth *Auth, mo
 			auth.credQuotaForceUntil = existing.credQuotaForceUntil
 			if !clearedAuthGrantRetry {
 				auth.credentialRetryAfter = existing.credentialRetryAfter
+				auth.authCredentialRebindUntil = existing.authCredentialRebindUntil
 				auth.nonAuthCredentialRetryAfter = existing.nonAuthCredentialRetryAfter
 				auth.nonAuthCredentialLastError = cloneError(existing.nonAuthCredentialLastError)
+				auth.nonAuthCredentialRebindUntil = existing.nonAuthCredentialRebindUntil
 				auth.nonQuotaCooldownUntil = existing.nonQuotaCooldownUntil
 			}
 			auth.forceCooldownSeeded = existing.forceCooldownSeeded
@@ -808,8 +814,10 @@ func (m *Manager) updateInternalLocked(ctx context.Context, base, auth *Auth, mo
 			auth.quotaForceCooldownUntil = existing.quotaForceCooldownUntil
 			auth.credQuotaForceUntil = existing.credQuotaForceUntil
 			auth.credentialRetryAfter = existing.credentialRetryAfter
+			auth.authCredentialRebindUntil = existing.authCredentialRebindUntil
 			auth.nonAuthCredentialRetryAfter = existing.nonAuthCredentialRetryAfter
 			auth.nonAuthCredentialLastError = cloneError(existing.nonAuthCredentialLastError)
+			auth.nonAuthCredentialRebindUntil = existing.nonAuthCredentialRebindUntil
 			auth.nonQuotaCooldownUntil = existing.nonQuotaCooldownUntil
 			auth.forceCooldownSeeded = existing.forceCooldownSeeded
 			if auth.LastError == nil && existing.LastError != nil {
@@ -854,7 +862,7 @@ func (m *Manager) updateInternalLocked(ctx context.Context, base, auth *Auth, mo
 		auth.Generation++
 	}
 	_, deferCooldownCleanup := m.cooldownRestoreIDs[auth.ID]
-	m.applyPendingCooldownRestoreLocked(auth, now)
+	m.applyPendingCooldownRestoreLocked(auth, now, false)
 	auth.UpdatedAt = now
 	cooldownStateChanged = m.migrateAuthAliasModelStatesLocked(auth, nil, now, false) || cooldownStateChanged
 	seedInitialForceCooldownDeadlines(auth)
@@ -1028,6 +1036,13 @@ func reconcileReenabledAuthState(auth, existing *Auth, now time.Time) bool {
 		return false
 	}
 	changed := clearTOSViolationMetadata(auth)
+	if clearClaudeAccountOnHoldMetadata(auth) {
+		changed = true
+	}
+	if isClaudeAccountOnHoldResultError(auth.RefreshError) {
+		auth.RefreshError = nil
+		changed = true
+	}
 	for _, state := range auth.ModelStates {
 		if state == nil || state.Status != StatusDisabled {
 			continue

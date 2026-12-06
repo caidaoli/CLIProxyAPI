@@ -650,10 +650,13 @@ func selectGroupResponses(collected []ojson.Result, group *FunctionCallGroup) ([
 }
 
 func functionResponseFieldKey(part ojson.Result) string {
-	if part.Get("functionResponse").Exists() {
+	if !part.IsObject() {
+		return ""
+	}
+	if part.Get("functionResponse").IsObject() {
 		return "functionResponse"
 	}
-	if part.Get("function_response").Exists() {
+	if part.Get("function_response").IsObject() {
 		return "function_response"
 	}
 	return ""

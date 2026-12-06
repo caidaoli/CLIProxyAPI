@@ -1,6 +1,7 @@
 package session
 
 import (
+	"bytes"
 	"container/list"
 	"crypto/sha256"
 	"encoding/hex"
@@ -114,17 +115,21 @@ func ExtractCanonicalTurns(format sdktranslator.Format, payload []byte) []Canoni
 	return normalizeCanonicalTurns(turns)
 }
 
+func isPresentJSON(value ojson.Result) bool {
+	return value.Exists() && value.Type != ojson.Null
+}
+
 func inferCanonicalFormat(root ojson.Result) sdktranslator.Format {
-	if req := root.Get("request"); req.Exists() && !root.Get("contents").Exists() {
+	if req := root.Get("request"); req.IsObject() && !isPresentJSON(root.Get("contents")) {
 		root = req
 	}
-	if root.Get("contents").IsArray() || root.Get("systemInstruction").Exists() || root.Get("system_instruction").Exists() {
+	if root.Get("contents").IsArray() || isPresentJSON(root.Get("systemInstruction")) || isPresentJSON(root.Get("system_instruction")) {
 		return sdktranslator.FormatGemini
 	}
-	if root.Get("instructions").Exists() {
+	if isPresentJSON(root.Get("instructions")) {
 		return sdktranslator.FormatOpenAIResponse
 	}
-	if input := root.Get("input"); input.Exists() {
+	if input := root.Get("input"); isPresentJSON(input) {
 		if input.Type == ojson.String {
 			return sdktranslator.FormatInteractions
 		}
@@ -136,7 +141,7 @@ func inferCanonicalFormat(root ojson.Result) sdktranslator.Format {
 		}
 		return sdktranslator.FormatOpenAIResponse
 	}
-	if root.Get("system").Exists() {
+	if isPresentJSON(root.Get("system")) {
 		return sdktranslator.FormatClaude
 	}
 	return sdktranslator.FormatOpenAI
@@ -144,7 +149,7 @@ func inferCanonicalFormat(root ojson.Result) sdktranslator.Format {
 
 func appendMessagesTurns(turns *[]CanonicalTurn, root ojson.Result, includeTopLevelSystem bool) {
 	if includeTopLevelSystem {
-		if system := root.Get("system"); system.Exists() {
+		if system := root.Get("system"); isPresentJSON(system) {
 			appendTurn(turns, "system", canonicalPartsFromJSON(system, true))
 		}
 	}
@@ -160,7 +165,7 @@ func appendMessagesTurns(turns *[]CanonicalTurn, root ojson.Result, includeTopLe
 		content := message.Get("content")
 		parts := canonicalPartsFromJSON(content, maskSystem)
 		for _, key := range []string{"tool_calls", "tool_call", "function_call", "tool_use"} {
-			if value := message.Get(key); value.Exists() {
+			if value := message.Get(key); isPresentJSON(value) {
 				parts = append(parts, canonicalPartsFromJSON(value, maskSystem)...)
 			}
 		}
@@ -173,14 +178,14 @@ func appendMessagesTurns(turns *[]CanonicalTurn, root ojson.Result, includeTopLe
 }
 
 func appendResponsesTurns(turns *[]CanonicalTurn, root ojson.Result) {
-	if instructions := root.Get("instructions"); instructions.Exists() {
+	if instructions := root.Get("instructions"); isPresentJSON(instructions) {
 		appendTurn(turns, "system", canonicalPartsFromJSON(instructions, true))
 	}
 	if !hasCanonicalTurnCapacity(turns) {
 		return
 	}
 	input := root.Get("input")
-	if !input.Exists() {
+	if !isPresentJSON(input) {
 		return
 	}
 	if input.Type == ojson.String {
@@ -219,28 +224,32 @@ func appendResponsesTurns(turns *[]CanonicalTurn, root ojson.Result) {
 }
 
 func appendGeminiTurns(turns *[]CanonicalTurn, root ojson.Result) {
-	if req := root.Get("request"); req.Exists() && !root.Get("contents").Exists() {
+	if req := root.Get("request"); req.IsObject() && !isPresentJSON(root.Get("contents")) {
 		root = req
 	}
 	cached := root.Get("cachedContent")
-	if !cached.Exists() {
+	if !isPresentJSON(cached) {
 		cached = root.Get("cached_content")
 	}
-	if cached.Exists() {
+	if isPresentJSON(cached) {
 		appendTurn(turns, "system", []CanonicalPart{canonicalResourcePart(cached)})
 	}
-	if system := root.Get("systemInstruction"); system.Exists() {
+	if system := root.Get("systemInstruction"); isPresentJSON(system) {
 		appendTurn(turns, "system", canonicalPartsFromJSON(system, true))
-	} else if system := root.Get("system_instruction"); system.Exists() {
+	} else if system := root.Get("system_instruction"); isPresentJSON(system) {
 		appendTurn(turns, "system", canonicalPartsFromJSON(system, true))
 	}
-	root.Get("contents").ForEach(func(_, content ojson.Result) bool {
+	contents := root.Get("contents")
+	if !contents.IsArray() {
+		return
+	}
+	contents.ForEach(func(_, content ojson.Result) bool {
 		if !hasCanonicalTurnCapacity(turns) {
 			return false
 		}
 		role := canonicalRole(content.Get("role").String())
 		if role == "" {
-			role = "unknown"
+			role = "user"
 		}
 		maskSystem := role == "system"
 		contentParts := content.Get("parts")
@@ -254,16 +263,16 @@ func appendGeminiTurns(turns *[]CanonicalTurn, root ojson.Result) {
 }
 
 func appendInteractionTurns(turns *[]CanonicalTurn, root ojson.Result) {
-	if system := root.Get("system_instruction"); system.Exists() {
+	if system := root.Get("system_instruction"); isPresentJSON(system) {
 		appendTurn(turns, "system", canonicalPartsFromJSON(system, true))
-	} else if system := root.Get("systemInstruction"); system.Exists() {
+	} else if system := root.Get("systemInstruction"); isPresentJSON(system) {
 		appendTurn(turns, "system", canonicalPartsFromJSON(system, true))
 	}
 	appendInteractionValue(turns, root.Get("input"), "")
 }
 
 func appendInteractionValue(turns *[]CanonicalTurn, value ojson.Result, inheritedRole string) bool {
-	if !value.Exists() {
+	if !isPresentJSON(value) {
 		return true
 	}
 	if !hasCanonicalTurnCapacity(turns) {
@@ -335,7 +344,7 @@ func hasCanonicalTurnCapacity(turns *[]CanonicalTurn) bool {
 }
 
 func canonicalPartsFromJSON(value ojson.Result, maskSystemDynamics bool) []CanonicalPart {
-	if !value.Exists() {
+	if !isPresentJSON(value) {
 		return nil
 	}
 	switch value.Type {
@@ -351,6 +360,9 @@ func canonicalPartsFromJSON(value ojson.Result, maskSystemDynamics bool) []Canon
 			parts := make([]CanonicalPart, 0, maxCanonicalPartsPerTurn+1)
 			var droppedCount int
 			value.ForEach(func(_, child ojson.Result) bool {
+				if !isPresentJSON(child) {
+					return true
+				}
 				if len(parts) >= maxCanonicalPartsPerTurn {
 					droppedCount++
 					return true
@@ -378,18 +390,20 @@ func canonicalPartsFromJSON(value ojson.Result, maskSystemDynamics bool) []Canon
 		if text := value.Get("text"); text.Type == ojson.String {
 			textPart := canonicalTextPart(text, maskSystemDynamics)
 			if textPart.Value != "" ||
-				(!value.Get("content").Exists() && !value.Get("parts").Exists() && !isToolPartType(typ) && !hasMediaField(value)) {
+				(!isPresentJSON(value.Get("content")) && !isPresentJSON(value.Get("parts")) && !isToolPartType(typ) && !hasMediaField(value)) {
 				return []CanonicalPart{textPart}
 			}
 		}
-		if content := value.Get("content"); content.Exists() {
+		content := value.Get("content")
+		if isPresentJSON(content) {
 			return canonicalPartsFromJSON(content, maskSystemDynamics)
 		}
-		if parts := value.Get("parts"); parts.Exists() {
+		parts := value.Get("parts")
+		if isPresentJSON(parts) {
 			return canonicalPartsFromJSON(parts, maskSystemDynamics)
 		}
 		if typ == "input_text" || typ == "output_text" || typ == "text" {
-			if text := value.Get("text"); text.Exists() {
+			if text := value.Get("text"); isPresentJSON(text) {
 				return []CanonicalPart{canonicalTextPart(text, maskSystemDynamics)}
 			}
 		}
@@ -397,21 +411,24 @@ func canonicalPartsFromJSON(value ojson.Result, maskSystemDynamics bool) []Canon
 			return []CanonicalPart{canonicalToolJSONPart("tool:"+typ, value, false)}
 		}
 		if hasMediaField(value) {
-			return []CanonicalPart{canonicalJSONPart("media", value)}
+			return []CanonicalPart{canonicalToolJSONPart("media", value, false)}
 		}
-		return []CanonicalPart{canonicalJSONPart("json", value)}
+		if content.Exists() || parts.Exists() {
+			return nil
+		}
+		return []CanonicalPart{canonicalToolJSONPart("json", value, false)}
 	default:
 		return []CanonicalPart{canonicalJSONPart("value", value)}
 	}
 }
 
 func hasMediaField(value ojson.Result) bool {
-	return value.Get("image_url").Exists() ||
-		value.Get("inlineData").Exists() ||
-		value.Get("inline_data").Exists() ||
-		value.Get("fileData").Exists() ||
-		value.Get("file_data").Exists() ||
-		value.Get("source").Exists()
+	return isPresentJSON(value.Get("image_url")) ||
+		isPresentJSON(value.Get("inlineData")) ||
+		isPresentJSON(value.Get("inline_data")) ||
+		isPresentJSON(value.Get("fileData")) ||
+		isPresentJSON(value.Get("file_data")) ||
+		isPresentJSON(value.Get("source"))
 }
 
 func canonicalTextPart(value ojson.Result, maskSystemDynamics bool) CanonicalPart {
@@ -439,7 +456,15 @@ func canonicalJSONPart(kind string, value ojson.Result) CanonicalPart {
 }
 
 func canonicalToolJSONPart(kind string, value ojson.Result, stripText bool) CanonicalPart {
-	return canonicalJSONPartRaw(kind, stripVolatileToolFields(value, stripText))
+	raw := stripVolatileToolFields(value, stripText)
+	if len(raw) > largePartThreshold {
+		// Large parts are sampled from raw JSON, without the usual re-encoding.
+		var compact bytes.Buffer
+		if errCompact := json.Compact(&compact, []byte(raw)); errCompact == nil {
+			raw = compact.String()
+		}
+	}
+	return canonicalJSONPartRaw(kind, raw)
 }
 
 func stripVolatileToolFields(value ojson.Result, stripText bool) string {
@@ -454,7 +479,7 @@ func stripVolatileToolFields(value ojson.Result, stripText bool) string {
 	}
 	for {
 		beforeLen := doc.Len()
-		for _, path := range []string{"extra_content.google", "extra_content"} {
+		for _, path := range []string{"extra_content.google", "extra_content", "extraContent.google", "extraContent"} {
 			deleteToolMetadataKey(doc, path+".thoughtSignature")
 			deleteToolMetadataKey(doc, path+".thought_signature")
 			if field := doc.Get(path); field.IsObject() && len(field.Map()) == 0 {
@@ -575,12 +600,12 @@ func isToolPartType(value string) bool {
 
 func geminiToolPartKind(value ojson.Result) string {
 	for _, field := range []string{"functionCall", "function_call"} {
-		if value.Get(field).Exists() {
+		if isPresentJSON(value.Get(field)) {
 			return "tool:function_call"
 		}
 	}
 	for _, field := range []string{"functionResponse", "function_response"} {
-		if value.Get(field).Exists() {
+		if isPresentJSON(value.Get(field)) {
 			return "tool:function_response"
 		}
 	}

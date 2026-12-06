@@ -807,12 +807,14 @@ func claudePassthroughEntrypoint(body []byte, incomingHeaders http.Header) strin
 	if ep := extractClaudeBillingTagValue(billingText, "cc_entrypoint"); ep != "" {
 		return ep
 	}
-	if ua := helps.HeaderValueCaseInsensitive(incomingHeaders, "User-Agent"); ua != "" {
-		if start := strings.Index(ua, "(external,"); start >= 0 {
-			rest := ua[start+len("(external,"):]
-			if end := strings.IndexByte(rest, ')'); end >= 0 {
-				if ep := strings.TrimSpace(rest[:end]); ep != "" {
-					return ep
+	if ua := strings.TrimSpace(helps.HeaderValueCaseInsensitive(incomingHeaders, "User-Agent")); ua != "" {
+		if _, comment, ok := strings.Cut(ua, "("); ok {
+			if inner, _, okClose := strings.Cut(comment, ")"); okClose {
+				fields := strings.Split(inner, ",")
+				if len(fields) >= 2 && strings.EqualFold(strings.TrimSpace(fields[0]), "external") {
+					if ep := strings.TrimSpace(fields[1]); ep != "" {
+						return ep
+					}
 				}
 			}
 		}
@@ -1670,6 +1672,13 @@ func applyClaudeHeadersWithDeviceProfile(
 			}
 		}
 	}
+	omitProxyExtendedCacheTTL := wirePolicy.Cloak && !confirmedClaudeCode && !helps.ClaudePayloadHas1hTTL(body) &&
+		(cloakSettings.cacheTTL == config.ClaudeCloakCacheTTL5m ||
+			isExplicitPromptCacheModeContext(r.Context()) ||
+			countCacheControls(body) > 0 ||
+			isClaudeBodyCacheFinalizedContext(r.Context()))
+	isNewThread := strings.TrimSpace(ojson.GetBytesNoCopy(body, "thread.previous_message_id").String()) == ""
+	omitNewThreadProxyExtendedCacheTTL := preserveThreadCapabilities && isNewThread && omitProxyExtendedCacheTTL && !requestedMap[claudeExtendedCacheTTLBeta]
 	// A Thread declares capabilities for all turns, not just its first body.
 	// Preserve them before binding the final emitted profile to its response ID.
 	if preserveThreadCapabilities {
@@ -1690,13 +1699,16 @@ func applyClaudeHeadersWithDeviceProfile(
 		} else {
 			threadCapabilities = incomingBetas
 			if useOAuthBetas {
-				threadCapabilities = withClaudeOAuthCredentialBetas(threadCapabilities, !wirePolicy.Uncloak)
+				threadCapabilities = withClaudeOAuthCredentialBetas(threadCapabilities, !wirePolicy.Uncloak && !omitNewThreadProxyExtendedCacheTTL)
 			}
 			for _, beta := range extraBetas {
 				threadCapabilities = withClaudeBetaAppended(threadCapabilities, beta)
 			}
 			// Keep required protocol additions after the client-declared capabilities.
 			for _, beta := range strings.Split(baseBetas, ",") {
+				if omitNewThreadProxyExtendedCacheTTL && strings.TrimSpace(beta) == claudeExtendedCacheTTLBeta {
+					continue
+				}
 				threadCapabilities = withClaudeBetaAppended(threadCapabilities, beta)
 			}
 			if advisorNeeded {
@@ -1736,6 +1748,9 @@ func applyClaudeHeadersWithDeviceProfile(
 				baseBetas = withoutClaudeBeta(baseBetas, claudeThinkingDisplayUpdatesBeta)
 			}
 			if helps.IsClaudeSubagentRequest(incomingHeaders, body) && !helps.ClaudeSubagentRequests1h(incomingHeaders, body) {
+				baseBetas = withoutClaudeBeta(baseBetas, claudeExtendedCacheTTLBeta)
+			}
+			if omitProxyExtendedCacheTTL {
 				baseBetas = withoutClaudeBeta(baseBetas, claudeExtendedCacheTTLBeta)
 			}
 			reqModel := strings.ToLower(strings.TrimSpace(ojson.GetBytesNoCopy(body, "model").String()))
