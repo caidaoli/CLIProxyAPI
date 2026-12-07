@@ -844,6 +844,16 @@ type antigravityAccessTokenRenewalError struct{ error }
 func (e antigravityAccessTokenRenewalError) Unwrap() error                 { return e.error }
 func (antigravityAccessTokenRenewalError) IsAccessTokenRenewalError() bool { return true }
 
+func antigravityTokenRefreshWindow(cfg *config.Config) time.Duration {
+	window := antigravityRequestTokenSafetyWindow
+	if cfg != nil {
+		if d, errParse := time.ParseDuration(cfg.Antigravity.RefreshLead); errParse == nil && d > 0 {
+			window = d
+		}
+	}
+	return window
+}
+
 func antigravityNeedsAccessTokenRefresh(auth *cliproxyauth.Auth, cfg *config.Config) bool {
 	if auth == nil {
 		return false
@@ -853,13 +863,7 @@ func antigravityNeedsAccessTokenRefresh(auth *cliproxyauth.Auth, cfg *config.Con
 		return true
 	}
 	expiry, _ := auth.ExpirationTime()
-	window := antigravityRequestTokenSafetyWindow
-	if cfg != nil {
-		if d, errParse := time.ParseDuration(cfg.Antigravity.RefreshLead); errParse == nil && d > 0 {
-			window = d
-		}
-	}
-	return !expiry.After(antigravityNow().Add(window))
+	return !expiry.After(antigravityNow().Add(antigravityTokenRefreshWindow(cfg)))
 }
 
 // detachedAntigravityCredentialContext preserves non-cancellation context
@@ -1729,7 +1733,16 @@ func (e *AntigravityExecutor) fetchAntigravityProjectIDWithTier(ctx context.Cont
 		cliproxyexecutor.MarkUpstreamAttempt(ctx)
 		return "", "", errFetch
 	}
-	return strings.TrimSpace(projectID), strings.TrimSpace(paidTierID), nil
+	projectID = strings.TrimSpace(projectID)
+	if projectID == "" {
+		cliproxyexecutor.MarkUpstreamAttempt(ctx)
+	}
+	return projectID, strings.TrimSpace(paidTierID), nil
+}
+
+type antigravityProjectDiscoveryFlightResult struct {
+	projectID         string
+	upstreamAttempted bool
 }
 
 func (e *AntigravityExecutor) projectIDForRequest(ctx context.Context, auth *cliproxyauth.Auth, accessToken string, allowLazyDiscovery bool) (string, error) {
@@ -1806,7 +1819,12 @@ func (e *AntigravityExecutor) discoverProjectIDForV1Internal(ctx context.Context
 		return runDiscovery(ctx)
 	}
 	flightCh := aicodeProjectDiscoveryGroup.Load().DoChan(cacheKey, func() (any, error) {
-		return runDiscovery(detachedAntigravityCredentialContext(ctx))
+		flightCtx := cliproxyexecutor.WithUpstreamAttemptTracker(detachedAntigravityCredentialContext(ctx))
+		projectID, errRun := runDiscovery(flightCtx)
+		return antigravityProjectDiscoveryFlightResult{
+			projectID:         projectID,
+			upstreamAttempted: cliproxyexecutor.UpstreamAttempted(flightCtx),
+		}, errRun
 	})
 	var sfRes singleflight.Result
 	select {
@@ -1814,15 +1832,17 @@ func (e *AntigravityExecutor) discoverProjectIDForV1Internal(ctx context.Context
 		return "", ctx.Err()
 	case sfRes = <-flightCh:
 	}
-	result, errDo := sfRes.Val, sfRes.Err
-	if errDo != nil {
-		return "", errDo
+	flightRes, hasFlightRes := sfRes.Val.(antigravityProjectDiscoveryFlightResult)
+	if hasFlightRes && flightRes.upstreamAttempted {
+		cliproxyexecutor.MarkUpstreamAttempt(ctx)
 	}
-	projectID, ok := result.(string)
-	if !ok || strings.TrimSpace(projectID) == "" {
+	if sfRes.Err != nil {
+		return "", sfRes.Err
+	}
+	if !hasFlightRes || strings.TrimSpace(flightRes.projectID) == "" {
 		return "", prepareAntigravityProjectIDError(nil)
 	}
-	return strings.TrimSpace(projectID), nil
+	return strings.TrimSpace(flightRes.projectID), nil
 }
 
 func antigravityProjectIDFromAuth(auth *cliproxyauth.Auth) string {
@@ -1975,23 +1995,54 @@ func missingAntigravityProjectIDError(cause error) statusErr {
 		sErr.streamTruncated = true
 	}
 
+	type terminalUnauthorizedMarker interface {
+		IsTerminalUnauthorized() bool
+	}
+	var tum terminalUnauthorizedMarker
+	if statusCode == http.StatusUnauthorized && errors.As(cause, &tum) && tum != nil && tum.IsTerminalUnauthorized() {
+		sErr.terminalUnauthorized = true
+	}
+
+	type requestStopMarker interface {
+		IsRequestStop() bool
+	}
+	var rsm requestStopMarker
+	if errors.As(cause, &rsm) && rsm != nil && rsm.IsRequestStop() {
+		sErr.requestStop = true
+	}
+
 	responseBody := antigravityResponseBodyFromError(cause)
-	if statusCode == http.StatusTooManyRequests && sErr.retryAfter == nil && len(responseBody) > 0 {
+	if (statusCode == http.StatusTooManyRequests || statusCode == http.StatusRequestTimeout || statusCode == http.StatusServiceUnavailable) && sErr.retryAfter == nil && len(responseBody) > 0 {
 		if retryAfter, parseErr := helps.ParseRetryDelay(responseBody); parseErr == nil && retryAfter != nil {
 			sErr.retryAfter = retryAfter
 		}
 	}
 
 	preserveAntigravityCauseTOSMetadata(&sErr, cause, statusCode, responseBody)
-	if reason, credTerm, reqTerm := parseAntigravityPolicyErrorForStatus(statusCode, responseBody); reason != "" {
-		if credTerm {
+	if statusCode == http.StatusForbidden && !sErr.tosViolation {
+		if (len(responseBody) > 0 && cliproxyauth.IsAntigravityValidationRequiredError(statusErr{code: statusCode, msg: string(responseBody)})) ||
+			cliproxyauth.IsAntigravityValidationRequiredError(cause) {
+			sErr.validationRequired = true
 			sErr.credentialScoped = true
 		}
-		if reqTerm {
-			sErr.requestStop = true
-			if !credTerm {
-				sErr.requestScoped = true
-				sErr.credentialScoped = false
+	}
+	if !sErr.tosViolation {
+		if reason, credTerm, reqTerm := parseAntigravityPolicyErrorForStatus(statusCode, responseBody); reason != "" {
+			if statusCode == http.StatusUnauthorized && credTerm && !reqTerm && reason != "ACCESS_TOKEN_EXPIRED" {
+				sErr.terminalUnauthorized = true
+			}
+			if credTerm {
+				sErr.credentialScoped = true
+				if reason != "ACCESS_TOKEN_EXPIRED" {
+					sErr.requestStop = true
+				}
+			}
+			if reqTerm {
+				sErr.requestStop = true
+				if !credTerm {
+					sErr.requestScoped = true
+					sErr.credentialScoped = false
+				}
 			}
 		}
 	}

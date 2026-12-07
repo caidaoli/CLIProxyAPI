@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -313,25 +314,76 @@ func (m *Manager) devinModelLevelCoolingEnabled() bool {
 	return cfg != nil && cfg.Devin.ModelLevelCooling
 }
 
-func (m *Manager) applyAuthRegistryProjections(snapshot *Auth, now time.Time) {
+const maxAuthRegistryProjectionRetries = 10
+
+func (m *Manager) applyAuthRegistryProjections(snapshot *Auth, now time.Time) bool {
+	if m == nil || snapshot == nil || strings.TrimSpace(snapshot.ID) == "" {
+		return true
+	}
+	reg := registry.GetGlobalRegistry()
+	for retry := 0; retry < maxAuthRegistryProjectionRetries; retry++ {
+		// Hold m.mu.RLock across registration validation and registry commit so
+		// same-ID credential replacement (which mutates m.authEpochs/m.auths
+		// under m.mu.Lock) cannot interleave between the epoch check and
+		// ApplyClientModelProjections. Lock order is strictly m.mu -> reg.mutex.
+		m.mu.RLock()
+		current := m.auths[snapshot.ID]
+		sameRegistration := current != nil &&
+			current.RegistrationEpoch == snapshot.RegistrationEpoch &&
+			(m.authEpochs == nil || m.authEpochs[snapshot.ID] == snapshot.RegistrationEpoch)
+		if !sameRegistration {
+			m.mu.RUnlock()
+			return true
+		}
+		if current.Generation > snapshot.Generation {
+			snapshot = current.Clone()
+			now = time.Now()
+		}
+		supportedModels, regEpoch := reg.GetModelsAndEpochForClient(snapshot.ID)
+		if len(supportedModels) == 0 {
+			m.mu.RUnlock()
+			return true
+		}
+		projections := make([]registry.ClientModelProjection, 0, len(supportedModels))
+		for _, sm := range supportedModels {
+			if sm == nil || strings.TrimSpace(sm.ID) == "" {
+				continue
+			}
+			projections = append(projections, m.clientModelProjectionForAuth(snapshot, sm.ID, now))
+		}
+		if len(projections) == 0 {
+			m.mu.RUnlock()
+			return true
+		}
+		if m.beforeApplyRegistryProjectionsHook != nil {
+			m.beforeApplyRegistryProjectionsHook(snapshot.ID, regEpoch, retry)
+		}
+		applied := reg.ApplyClientModelProjections(snapshot.ID, regEpoch, snapshot.Generation, projections)
+		m.mu.RUnlock()
+		if applied {
+			return true
+		}
+		// If the catalog epoch is unchanged, ApplyClientModelProjections rejected
+		// a stale generation (a newer projection already won); do not retry.
+		if reg.ClientRegistrationEpoch(snapshot.ID) == regEpoch {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *Manager) scheduleAuthRegistryProjectionResync(snapshot *Auth) {
 	if m == nil || snapshot == nil || strings.TrimSpace(snapshot.ID) == "" {
 		return
 	}
-	reg := registry.GetGlobalRegistry()
-	supportedModels, regEpoch := reg.GetModelsAndEpochForClient(snapshot.ID)
-	if len(supportedModels) == 0 {
-		return
-	}
-	projections := make([]registry.ClientModelProjection, 0, len(supportedModels))
-	for _, sm := range supportedModels {
-		if sm == nil || strings.TrimSpace(sm.ID) == "" {
-			continue
+	go func(target *Auth) {
+		for {
+			runtime.Gosched()
+			if m.applyAuthRegistryProjections(target, time.Now()) {
+				return
+			}
 		}
-		projections = append(projections, m.clientModelProjectionForAuth(snapshot, sm.ID, now))
-	}
-	if len(projections) > 0 {
-		reg.ApplyClientModelProjections(snapshot.ID, regEpoch, snapshot.Generation, projections)
-	}
+	}(snapshot)
 }
 
 // rescopeDevinCredentialQuotaForModelCooling converts an active Devin
@@ -431,8 +483,6 @@ func (m *Manager) clearDisabledCooldownStates(cfg *internalconfig.Config) []stri
 	}
 	now := time.Now()
 	snapshots := make([]*Auth, 0)
-	authIDs := make([]string, 0)
-	devinRescoped := make([]*Auth, 0)
 	m.mu.Lock()
 	for _, auth := range m.auths {
 		if auth == nil {
@@ -440,22 +490,15 @@ func (m *Manager) clearDisabledCooldownStates(cfg *internalconfig.Config) []stri
 		}
 		isDisabled := auth.Disabled || auth.Status == StatusDisabled
 		var cleared bool
-		var rescoped bool
 		if isDisabled {
 			cleared = clearCooldownStateForAuth(auth, now)
 		} else if quotaCooldownDisabledForAuthWithConfig(auth, cfg) {
 			cleared = clearDisabledCooldownStateForAuth(auth, now)
 		} else if cfg != nil && cfg.Devin.ModelLevelCooling {
-			rescoped = rescopeDevinCredentialQuotaForModelCooling(auth, now)
-			cleared = rescoped
+			cleared = rescopeDevinCredentialQuotaForModelCooling(auth, now)
 		}
 		if cleared {
-			snap := auth.Clone()
-			snapshots = append(snapshots, snap)
-			authIDs = append(authIDs, auth.ID)
-			if rescoped {
-				devinRescoped = append(devinRescoped, snap)
-			}
+			snapshots = append(snapshots, auth.Clone())
 		}
 	}
 	m.mu.Unlock()
@@ -465,16 +508,34 @@ func (m *Manager) clearDisabledCooldownStates(cfg *internalconfig.Config) []stri
 			m.scheduler.upsertAuth(snapshot)
 		}
 	}
-	for _, snapshot := range devinRescoped {
-		m.applyAuthRegistryProjections(snapshot, now)
+	authIDs := make([]string, 0, len(snapshots))
+	for _, snapshot := range snapshots {
+		authIDs = append(authIDs, snapshot.ID)
+		if !m.applyAuthRegistryProjections(snapshot, now) {
+			m.scheduleAuthRegistryProjectionResync(snapshot)
+		}
 	}
 	return authIDs
 }
 
 // PrepareCooldownRestore loads persisted cooldown records before auth registration begins.
 func (m *Manager) PrepareCooldownRestore(ctx context.Context) error {
+	snapshots, errPrepare := m.prepareCooldownRestore(ctx)
+	if errPrepare != nil {
+		return errPrepare
+	}
+	now := time.Now()
+	for _, snapshot := range snapshots {
+		if !m.applyAuthRegistryProjections(snapshot, now) {
+			m.scheduleAuthRegistryProjectionResync(snapshot)
+		}
+	}
+	return nil
+}
+
+func (m *Manager) prepareCooldownRestore(ctx context.Context) ([]*Auth, error) {
 	if m == nil {
-		return nil
+		return nil, nil
 	}
 	if ctx == nil {
 		ctx = context.Background()
@@ -500,7 +561,7 @@ func (m *Manager) PrepareCooldownRestore(ctx context.Context) error {
 	}
 	m.mu.RUnlock()
 	if store == nil {
-		return nil
+		return nil, nil
 	}
 	snapshots, errLoad := store.Load(ctx)
 	if errLoad != nil {
@@ -508,9 +569,9 @@ func (m *Manager) PrepareCooldownRestore(ctx context.Context) error {
 		storeChanged := storeVersion != m.cooldownStoreVersion
 		m.mu.RUnlock()
 		if storeChanged {
-			return nil
+			return nil, nil
 		}
-		return fmt.Errorf("load cooldown snapshots: %w", errLoad)
+		return nil, fmt.Errorf("load cooldown snapshots: %w", errLoad)
 	}
 	pending := make(map[string][]CooldownStateRecord, len(snapshots))
 	ids := make(map[string]struct{}, len(snapshots))
@@ -531,29 +592,31 @@ func (m *Manager) PrepareCooldownRestore(ctx context.Context) error {
 	m.mu.Lock()
 	if storeVersion != m.cooldownStoreVersion {
 		m.mu.Unlock()
-		return nil
+		return nil, nil
 	}
 	m.pendingCooldownRestore = pending
 	m.cooldownRestoreIDs = ids
 	m.cooldownRestoreVersion = storeVersion
 	now := time.Now()
 	schedulerSnapshots := make([]*Auth, 0, len(m.auths))
-	var rescopedDevin []*Auth
+	var projectionSnapshots []*Auth
 	for _, auth := range m.auths {
+		generation := auth.Generation
 		baseline, existed := preLoadBaselines[auth.ID]
 		refreshedOrReplaced := existed && (auth.CredentialVersion != baseline.credentialVersion ||
 			auth.RegistrationEpoch != baseline.registrationEpoch ||
 			!auth.LastRefreshedAt.Equal(baseline.lastRefreshedAt))
 		restored := m.applyPendingCooldownRestoreLocked(auth, now, refreshedOrReplaced)
-		rescoped := restored && m.devinModelLevelCoolingEnabled() && !m.cooldownDisabledForAuth(auth) &&
+		if restored && m.devinModelLevelCoolingEnabled() && !m.cooldownDisabledForAuth(auth) {
 			rescopeDevinCredentialQuotaForModelCooling(auth, now)
+		}
 		if len(m.cooldownStateRecordsForAuthLocked(auth, now)) > 0 {
 			m.cooldownRestoreIDs[auth.ID] = struct{}{}
 		}
 		snapshot := auth.Clone()
 		schedulerSnapshots = append(schedulerSnapshots, snapshot)
-		if rescoped {
-			rescopedDevin = append(rescopedDevin, snapshot)
+		if auth.Generation != generation {
+			projectionSnapshots = append(projectionSnapshots, snapshot)
 		}
 	}
 	m.mu.Unlock()
@@ -562,10 +625,7 @@ func (m *Manager) PrepareCooldownRestore(ctx context.Context) error {
 			m.scheduler.upsertAuth(auth)
 		}
 	}
-	for _, snapshot := range rescopedDevin {
-		m.applyAuthRegistryProjections(snapshot, now)
-	}
-	return nil
+	return projectionSnapshots, nil
 }
 
 // CompleteCooldownRestore reconciles persisted cooldown records after auth registration.
@@ -609,10 +669,22 @@ func (m *Manager) CompleteCooldownRestore(ctx context.Context) error {
 
 // RestoreCooldownStates restores unexpired persisted cooldown records into registered auths.
 func (m *Manager) RestoreCooldownStates(ctx context.Context) error {
-	if errPrepare := m.PrepareCooldownRestore(ctx); errPrepare != nil {
+	snapshots, errPrepare := m.prepareCooldownRestore(ctx)
+	if errPrepare != nil {
 		return errPrepare
 	}
-	return m.CompleteCooldownRestore(ctx)
+	now := time.Now()
+	var projectionErrs []error
+	for _, snapshot := range snapshots {
+		if !m.applyAuthRegistryProjections(snapshot, now) {
+			projectionErrs = append(projectionErrs, fmt.Errorf("apply registry projections for auth %s: catalog epoch changed across %d attempts", snapshot.ID, maxAuthRegistryProjectionRetries))
+		}
+	}
+	errComplete := m.CompleteCooldownRestore(ctx)
+	if len(projectionErrs) > 0 {
+		return errors.Join(append(projectionErrs, errComplete)...)
+	}
+	return errComplete
 }
 
 func restoreCooldownRecord(auth *Auth, record CooldownStateRecord, now time.Time, cooldownDisabled, refreshedOrReplaced bool) bool {

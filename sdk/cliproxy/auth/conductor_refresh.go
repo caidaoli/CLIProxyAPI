@@ -2284,7 +2284,10 @@ func (m *Manager) refreshAuthForRequestAtVersion(ctx context.Context, id, failed
 	if errOwnership := verifyAntigravityRequestCredential(ctx, base.Provider, base, false); errOwnership != nil {
 		return nil, errOwnership
 	}
-	updated, err := exec.Refresh(ctx, base.Clone())
+	// Attach the Manager execution refresh coordinator so background probes spawned
+	// inside Refresh can detach it and still serialize and persist follow-up refreshes.
+	refreshCtx := m.withExecutionAuthRefresh(ctx, executionAuthRefreshOptions{holdRefreshLock: true})
+	updated, err := exec.Refresh(refreshCtx, base.Clone())
 	// A background refresh has no request to replay. Its existing version
 	// checks protect the store; only an in-flight request needs lineage proof.
 	if err == nil && requestAttemptedAuthsFromContext(ctx) != nil {
@@ -2591,6 +2594,15 @@ func (m *Manager) recordRefreshFailure(ctx context.Context, id string, base *Aut
 		terminalRefresh = terminalRefresh || isPermanentRefreshAuthError(err)
 	}
 	sanitizedRefreshErr := sanitizeRenewalError(base, err)
+	var refreshErr *Error
+	if useUpstreamXAI {
+		refreshErr = upstreamRefreshErrorFromError(err)
+	} else {
+		refreshErr = refreshErrorFromError(err)
+	}
+	if !isTOSViolationResultError(sanitizedRefreshErr) && isTOSViolationResultError(refreshErr) {
+		sanitizedRefreshErr = refreshErr
+	}
 	tosViolationRefresh := isTOSViolationResultError(sanitizedRefreshErr)
 	accountOnHoldRefresh := isClaudeAccountOnHoldRefreshError(base, err)
 	// An in-session 401 may carry the rejected token before it is recorded on the auth.
@@ -2615,6 +2627,7 @@ func (m *Manager) recordRefreshFailure(ctx context.Context, id string, base *Aut
 	shouldReschedule := false
 	shouldUnschedule := false
 	var disabledSnapshot *Auth
+	var schedulerSnapshot *Auth
 	m.mu.Lock()
 	if current := m.auths[id]; current != nil {
 		if current.RegistrationEpoch != base.RegistrationEpoch || current.CredentialVersion != base.CredentialVersion || secretGrantChanged(base, current) {
@@ -2624,13 +2637,25 @@ func (m *Manager) recordRefreshFailure(ctx context.Context, id string, base *Aut
 			}
 			return err
 		}
+		wasTerminalUnauthorized := hasUnauthorizedAuthFailure(current)
+		if wasTerminalUnauthorized && !forceRefresh && !tosViolationRefresh && !accountOnHoldRefresh {
+			if failedAccessToken != "" && recordRejectedTokenOnAuth(current, failedAccessToken) {
+				current.Generation++
+				current.UpdatedAt = now
+				m.auths[id] = current
+				m.notifyAuthChangeLocked(id)
+				if m.scheduler != nil {
+					schedulerSnapshot = current.Clone()
+				}
+			}
+			m.mu.Unlock()
+			if m.scheduler != nil && schedulerSnapshot != nil {
+				m.scheduler.upsertAuth(schedulerSnapshot)
+			}
+			return err
+		}
 		if failedAccessToken != "" {
 			recordRejectedTokenOnAuth(current, failedAccessToken)
-		}
-		wasTerminalUnauthorized := hasUnauthorizedAuthFailure(current)
-		if wasTerminalUnauthorized && !forceRefresh {
-			m.mu.Unlock()
-			return err
 		}
 		if wasTerminalUnauthorized {
 			current.Generation++
@@ -2646,6 +2671,8 @@ func (m *Manager) recordRefreshFailure(ctx context.Context, id string, base *Aut
 				current.Disabled = true
 				current.RefreshFailures = 0
 				current.RequiresSignIn = false
+				current.RenewalVerified = false
+				current.LastRenewalVerifiedAt = time.Time{}
 				current.RejectedRefreshToken = ""
 				current.RejectedSIWCRefreshToken = ""
 				current.LastError = cloneError(sanitizedRefreshErr)
@@ -2657,6 +2684,7 @@ func (m *Manager) recordRefreshFailure(ctx context.Context, id string, base *Aut
 					current.NextRefreshAfter = now.Add(refreshFailureBackoff)
 					shouldReschedule = true
 				}
+				disabledSnapshot = current.Clone()
 			} else if accountOnHoldRefresh {
 				current.StatusMessage = claudeAccountOnHoldCode
 				current.Status = StatusDisabled
@@ -2685,9 +2713,12 @@ func (m *Manager) recordRefreshFailure(ctx context.Context, id string, base *Aut
 			m.auths[id] = current
 			m.notifyAuthChangeLocked(id)
 			if m.scheduler != nil {
-				m.scheduler.upsertAuth(current.Clone())
+				schedulerSnapshot = current.Clone()
 			}
 			m.mu.Unlock()
+			if m.scheduler != nil && schedulerSnapshot != nil {
+				m.scheduler.upsertAuth(schedulerSnapshot)
+			}
 			if tosViolationRefresh {
 				m.persistRefreshedTOSViolation(ctx, id, base)
 			} else if accountOnHoldRefresh {
@@ -2695,6 +2726,7 @@ func (m *Manager) recordRefreshFailure(ctx context.Context, id string, base *Aut
 			}
 			if disabledSnapshot != nil {
 				m.forgetWeightedAuthUpTo(disabledSnapshot.ID, disabledSnapshot.RegistrationEpoch, disabledSnapshot.Generation)
+				m.invalidateDisabledSessionAffinity(disabledSnapshot)
 				m.applyDisabledModelProjections(disabledSnapshot, now)
 			}
 			if shouldReschedule || accountOnHoldRefresh {
@@ -2715,12 +2747,8 @@ func (m *Manager) recordRefreshFailure(ctx context.Context, id string, base *Aut
 		}
 		current.Generation++
 		current.UpdatedAt = now
-		if useUpstreamXAI {
-			current.LastError = upstreamRefreshErrorFromError(err)
-		} else {
-			current.LastError = refreshErrorFromError(err)
-		}
-		if accountOnHoldRefresh {
+		current.LastError = refreshErr
+		if tosViolationRefresh || accountOnHoldRefresh {
 			current.RefreshError = sanitizedRefreshErr
 			current.LastError = cloneError(sanitizedRefreshErr)
 			current.RequiresSignIn = false
@@ -2769,6 +2797,7 @@ func (m *Manager) recordRefreshFailure(ctx context.Context, id string, base *Aut
 				current.NextRefreshAfter = now.Add(refreshFailureBackoff)
 				shouldReschedule = true
 			}
+			disabledSnapshot = current.Clone()
 		} else if accountOnHoldRefresh {
 			current.StatusMessage = claudeAccountOnHoldCode
 			current.Status = StatusDisabled
@@ -2918,10 +2947,13 @@ func (m *Manager) recordRefreshFailure(ctx context.Context, id string, base *Aut
 			m.notifyAuthChangeLocked(id)
 		}
 		if m.scheduler != nil {
-			m.scheduler.upsertAuth(current.Clone())
+			schedulerSnapshot = current.Clone()
 		}
 	}
 	m.mu.Unlock()
+	if m.scheduler != nil && schedulerSnapshot != nil {
+		m.scheduler.upsertAuth(schedulerSnapshot)
+	}
 	if tosViolationRefresh {
 		m.persistRefreshedTOSViolation(ctx, id, base)
 	} else if accountOnHoldRefresh {
@@ -2929,6 +2961,7 @@ func (m *Manager) recordRefreshFailure(ctx context.Context, id string, base *Aut
 	}
 	if disabledSnapshot != nil {
 		m.forgetWeightedAuthUpTo(disabledSnapshot.ID, disabledSnapshot.RegistrationEpoch, disabledSnapshot.Generation)
+		m.invalidateDisabledSessionAffinity(disabledSnapshot)
 		m.applyDisabledModelProjections(disabledSnapshot, now)
 	}
 	if shouldReschedule || accountOnHoldRefresh {
@@ -2937,6 +2970,36 @@ func (m *Manager) recordRefreshFailure(ctx context.Context, id string, base *Aut
 		m.queueRefreshUnschedule(id)
 	}
 	return err
+}
+
+func isDisabledSnapshotStillCurrentLocked(current, snapshot *Auth) bool {
+	return current != nil &&
+		snapshot != nil &&
+		current.RegistrationEpoch == snapshot.RegistrationEpoch &&
+		current.CredentialVersion == snapshot.CredentialVersion &&
+		(hasClaudeAccountOnHoldDisabled(current) ||
+			((current.Disabled || current.Status == StatusDisabled) &&
+				(hasAntigravityTOSViolation(current) || isTOSViolationResultError(current.LastError))))
+}
+
+func (m *Manager) invalidateDisabledSessionAffinity(snapshot *Auth) {
+	if m == nil || snapshot == nil || snapshot.ID == "" {
+		return
+	}
+	releaseMutation := m.lockAuthMutation(snapshot.ID)
+	defer releaseMutation()
+
+	m.mu.RLock()
+	current := m.auths[snapshot.ID]
+	stillCurrent := isDisabledSnapshotStillCurrentLocked(current, snapshot)
+	sel := m.selector
+	m.mu.RUnlock()
+	if !stillCurrent || sel == nil {
+		return
+	}
+	if invalidator, ok := sel.(interface{ InvalidateDisabledAuth(string) }); ok && invalidator != nil {
+		invalidator.InvalidateDisabledAuth(snapshot.ID)
+	}
 }
 
 func (m *Manager) applyDisabledModelProjections(snapshot *Auth, now time.Time) {
@@ -2948,10 +3011,7 @@ func (m *Manager) applyDisabledModelProjections(snapshot *Auth, now time.Time) {
 
 	m.mu.RLock()
 	current := m.auths[snapshot.ID]
-	stillCurrent := current != nil &&
-		current.RegistrationEpoch == snapshot.RegistrationEpoch &&
-		current.CredentialVersion == snapshot.CredentialVersion &&
-		hasClaudeAccountOnHoldDisabled(current)
+	stillCurrent := isDisabledSnapshotStillCurrentLocked(current, snapshot)
 	if stillCurrent {
 		snapshot = current.Clone()
 	}
@@ -3016,7 +3076,7 @@ func (m *Manager) ForceRefreshAll(ctx context.Context) []ForceRefreshResult {
 	m.mu.RLock()
 	ids := make([]string, 0, len(m.auths))
 	for id, auth := range m.auths {
-		if auth != nil && !auth.Disabled && !m.shouldSkipAntigravityBulkRefresh(auth) && (authHasRefreshCredential(auth) || auth.Runtime != nil) {
+		if auth != nil && !auth.Disabled && auth.Status != StatusDisabled && !m.shouldSkipAntigravityBulkRefresh(auth) && (authHasRefreshCredential(auth) || auth.Runtime != nil) {
 			ids = append(ids, id)
 		}
 	}

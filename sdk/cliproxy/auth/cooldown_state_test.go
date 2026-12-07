@@ -879,10 +879,29 @@ func TestManager_ClaudeCooldownHeadersSurviveFileRestore(t *testing.T) {
 				if !errors.As(errSelect, &cooldown) || cooldown.StatusCode() != http.StatusTooManyRequests {
 					t.Fatalf("restore=%t: SelectAuth() error = %v, want cooldown 429", restore, errSelect)
 				}
-				for key := range headers {
-					if got := cooldown.Headers().Get(key); got != headers.Get(key) {
+				before := time.Now().Unix()
+				gotHeaders := cooldown.Headers()
+				after := time.Now().Unix()
+				for _, key := range []string{
+					"Anthropic-Ratelimit-Unified-Status",
+					"Anthropic-Ratelimit-Unified-7d-Status",
+					"Anthropic-Ratelimit-Unified-Representative-Claim",
+				} {
+					if got := gotHeaders.Get(key); got != headers.Get(key) {
 						t.Fatalf("restore=%t: %s = %q, want %q", restore, key, got, headers.Get(key))
 					}
+				}
+				retrySeconds, errRetry := strconv.ParseInt(gotHeaders.Get("Retry-After"), 10, 64)
+				if errRetry != nil || retrySeconds <= 0 {
+					t.Fatalf("restore=%t: Retry-After = %q, want positive seconds", restore, gotHeaders.Get("Retry-After"))
+				}
+				unifiedReset := gotHeaders.Get("Anthropic-Ratelimit-Unified-Reset")
+				resetEpoch, errReset := strconv.ParseInt(unifiedReset, 10, 64)
+				if errReset != nil || resetEpoch < before+retrySeconds || resetEpoch > after+retrySeconds {
+					t.Fatalf("restore=%t: Anthropic-Ratelimit-Unified-Reset = %q, want in [%d, %d]", restore, unifiedReset, before+retrySeconds, after+retrySeconds)
+				}
+				if got := gotHeaders.Get("Anthropic-Ratelimit-Unified-7d-Reset"); got != unifiedReset {
+					t.Fatalf("restore=%t: Anthropic-Ratelimit-Unified-7d-Reset = %q, want %q", restore, got, unifiedReset)
 				}
 				if errFlush := manager.FlushCooldownStates(ctx); errFlush != nil {
 					t.Fatalf("FlushCooldownStates() error = %v", errFlush)

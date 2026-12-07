@@ -2,6 +2,8 @@ package helps
 
 import (
 	"bytes"
+	"iter"
+	"maps"
 	"net/http"
 	"reflect"
 	"slices"
@@ -11,11 +13,13 @@ import (
 
 	"github.com/MoeForge/moego/json"
 	"github.com/MoeForge/moego/ojson"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/copilot"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 )
 
 var payloadConfigEvaluations atomic.Int64
@@ -60,13 +64,111 @@ func ApplyPayloadConfigWithRequestForExecutor(cfg *config.Config, targetExecutor
 }
 
 // ApplyPayloadConfigWithRequestForExecutorDoc applies payload config in place on doc with explicit target executor context.
-func ApplyPayloadConfigWithRequestForExecutorDoc(cfg *config.Config, targetExecutor, model, protocol, fromProtocol, root string, doc *ojson.Doc, original []byte, requestedModel string, requestPath string, headers http.Header) {
-	_ = ApplyPayloadConfigWithTrackedPathsForExecutorDoc(cfg, targetExecutor, model, protocol, fromProtocol, root, doc, original, requestedModel, requestPath, headers)
+// Source model IDs can also be matched alongside the upstream and requested names.
+func ApplyPayloadConfigWithRequestForExecutorDoc(cfg *config.Config, targetExecutor, model, protocol, fromProtocol, root string, doc *ojson.Doc, original []byte, requestedModel string, requestPath string, headers http.Header, sourceModelIDs ...string) {
+	_, _ = applyPayloadConfigWithTrackedPathsForExecutorAndAuthDoc(cfg, targetExecutor, model, protocol, fromProtocol, root, doc, original, requestedModel, requestPath, headers, nil, sourceModelIDs)
 }
 
 func isCodexTargetExecutor(targetExecutor string) bool {
 	te := strings.ToLower(strings.TrimSpace(targetExecutor))
 	return te == "codex" || te == "codex-websockets" || te == "codex_websockets"
+}
+
+func isCopilotModelSensitiveCodexIntNorm(targetExecutor, protocol string) bool {
+	if !strings.EqualFold(strings.TrimSpace(targetExecutor), copilot.Provider) {
+		return false
+	}
+	proto := strings.ToLower(strings.TrimSpace(protocol))
+	return proto == sdktranslator.FormatOpenAIResponse.String() || proto == sdktranslator.FormatOpenAIDecisions.String()
+}
+
+func shouldSkipCodexToolIntegerNormalization(targetExecutor, protocol, model string) bool {
+	if isCodexTargetExecutor(targetExecutor) {
+		return true
+	}
+	if !isCopilotModelSensitiveCodexIntNorm(targetExecutor, protocol) {
+		return false
+	}
+	return isCopilotOpenAIModel(model)
+}
+
+func payloadReplacePathMayTarget(path, targetPath string) bool {
+	if payloadRuleTargetsPath(path, targetPath) {
+		return true
+	}
+	if path == "" || targetPath == "" || strings.Contains(targetPath, ".") {
+		return false
+	}
+	probeDoc := ojson.NewDocString("{}")
+	if errSet := probeDoc.Set(targetPath, "probe"); errSet != nil {
+		return false
+	}
+	source := probeDoc.Get("@this")
+	source.Index = 0
+	matched := false
+	visitPayloadReplacePath(source, path, func(val ojson.Result, steps []payloadReplacePathStep) {
+		if !matched && val.Type == ojson.String && payloadReplaceSourceChild(source, val) && payloadReplaceWritePath(steps) == targetPath {
+			matched = true
+		}
+	})
+	return matched
+}
+
+func payloadRulesMayWriteModel(rules config.PayloadConfig, protocol, fromProtocol string, headers http.Header, candidates []string, root, targetPath string) bool {
+	if targetPath == "" || len(candidates) == 0 {
+		return false
+	}
+	matches := func(entries []config.PayloadModelRule, paths iter.Seq[string], targetMatch func(path, target string) bool) bool {
+		for path := range paths {
+			fullPath := buildPayloadPath(root, path)
+			if !targetMatch(fullPath, targetPath) {
+				continue
+			}
+			for _, candidate := range candidates {
+				for _, entry := range entries {
+					if payloadModelSelectorMatches(entry, candidate, protocol, fromProtocol, headers) {
+						return true
+					}
+				}
+			}
+		}
+		return false
+	}
+	for _, ruleSet := range [][]config.PayloadRule{rules.Default, rules.DefaultRaw, rules.Override, rules.OverrideRaw} {
+		for i := range ruleSet {
+			if matches(ruleSet[i].Models, maps.Keys(ruleSet[i].Params), payloadRuleTargetsPath) {
+				return true
+			}
+		}
+	}
+	for i := range rules.Replace {
+		if matches(rules.Replace[i].Models, slices.Values(rules.Replace[i].Target.Paths), payloadReplacePathMayTarget) {
+			return true
+		}
+	}
+	return false
+}
+
+func userTouchedPayloadPath(paths []string, targetPath string) bool {
+	for _, p := range paths {
+		if payloadRuleTargetsPath(p, targetPath) {
+			return true
+		}
+	}
+	return false
+}
+
+func isCopilotOpenAIModel(model string) bool {
+	normalized := strings.ToLower(strings.TrimSpace(model))
+	normalized = strings.TrimPrefix(normalized, copilot.ModelPrefix)
+	normalized = strings.TrimSpace(thinking.ParseSuffix(normalized).ModelName)
+	if strings.HasPrefix(normalized, "gpt-") || normalized == "codex" || strings.HasPrefix(normalized, "codex-") {
+		return true
+	}
+	if len(normalized) >= 2 && normalized[0] == 'o' && normalized[1] >= '1' && normalized[1] <= '9' {
+		return len(normalized) == 2 || normalized[2] == '-' || normalized[2] == '.'
+	}
+	return false
 }
 
 // ApplyPayloadConfigWithTrackedPaths applies payload config and reports which
@@ -82,9 +184,10 @@ func ApplyPayloadConfigWithTrackedPathsDoc(cfg *config.Config, model, protocol, 
 }
 
 // ApplyPayloadConfigWithTrackedPathsForExecutor applies payload config with target executor awareness.
-// When headers indicate a Codex client and the target executor is not Codex or Codex WebSocket,
-// it normalizes tool parameter integer types to satisfy client-side integer deserialization (#6237).
-// For Codex and Codex WebSocket targets, integer normalization is skipped (#6244).
+// When headers indicate a Codex client, it normalizes tool parameter integer types to satisfy
+// client-side integer deserialization (#6237), except for Codex / Codex WebSocket targets (#6244)
+// and GitHub Copilot OpenAI Responses/Decisions routes (#8854) where upstream OpenAI models
+// strictly validate reserved built-in tool schemas.
 func ApplyPayloadConfigWithTrackedPathsForExecutor(cfg *config.Config, targetExecutor, model, protocol, fromProtocol, root string, payload, original []byte, requestedModel string, requestPath string, headers http.Header, trackedPaths ...string) ([]byte, map[string]bool) {
 	if len(payload) == 0 {
 		return payload, make(map[string]bool)
@@ -108,8 +211,9 @@ func applyPayloadConfigWithTrackedPathsForExecutorDoc(cfg *config.Config, target
 }
 
 type payloadRuleHooks struct {
-	onOverride func(string)
-	onFilter   func(string)
+	onOverride           func(string)
+	onFilter             func(string)
+	resolveCodexToolName func(string) string
 }
 
 func applyPayloadConfigWithTrackedPathsForExecutorAndAuthDoc(cfg *config.Config, targetExecutor, model, protocol, fromProtocol, root string, doc *ojson.Doc, original []byte, requestedModel, requestPath string, headers http.Header, auth *cliproxyauth.Auth, sourceModelIDs []string, trackedPaths ...string) (map[string]bool, bool) {
@@ -123,13 +227,34 @@ func applyPayloadConfigWithTrackedPathsForExecutorAndAuthDocWithHooks(cfg *confi
 		return touched, false
 	}
 	mutated := false
-	if IsCodexUserAgent(headers) && !isCodexTargetExecutor(targetExecutor) {
-		if NormalizeCodexToolIntegerTypesDoc(doc, headers) {
-			mutated = true
+	model = strings.TrimSpace(model)
+	var rules config.PayloadConfig
+	var hasPayloadRules bool
+	var candidates []string
+	modelPath := buildPayloadPath(root, "model")
+	if cfg != nil {
+		rules = cfg.Payload
+		hasPayloadRules = len(rules.Default) != 0 || len(rules.DefaultRaw) != 0 || len(rules.Override) != 0 || len(rules.OverrideRaw) != 0 || len(rules.Replace) != 0 || len(rules.Filter) != 0
+		if hasPayloadRules {
+			candidates = payloadModelCandidates(model, requestedModel, sourceModelIDs...)
 		}
 	}
-	if cfg == nil {
-		return touched, mutated
+	codexUserAgent := IsCodexUserAgent(headers)
+	skipCodexIntNorm := shouldSkipCodexToolIntegerNormalization(targetExecutor, protocol, model)
+	mayRewriteModel := codexUserAgent &&
+		isCopilotModelSensitiveCodexIntNorm(targetExecutor, protocol) &&
+		root == "" &&
+		hasPayloadRules &&
+		payloadRulesMayWriteModel(rules, protocol, fromProtocol, headers, candidates, root, modelPath)
+	var normalizedSlots map[string]string
+	normalizationOptions := CodexToolIntegerNormalizationOptions{ResolveToolName: hooks.resolveCodexToolName}
+	if mayRewriteModel {
+		normalizationOptions.OnChange = func(typePath, previousRaw string) {
+			if normalizedSlots == nil {
+				normalizedSlots = make(map[string]string)
+			}
+			normalizedSlots[typePath] = previousRaw
+		}
 	}
 
 	markTouched := func(resolvedPath string) {
@@ -144,7 +269,7 @@ func applyPayloadConfigWithTrackedPathsForExecutorAndAuthDocWithHooks(cfg *confi
 	var strippedToolChoicePath string
 	// Apply disable-image-generation filtering before payload rules so config payload
 	// overrides can explicitly re-enable image_generation when desired.
-	if shouldStripImageGeneration(cfg.DisableImageGeneration, requestPath) {
+	if cfg != nil && shouldStripImageGeneration(cfg.DisableImageGeneration, requestPath) {
 		if removeToolTypeFromPayloadWithRootDoc(doc, root, "image_generation") {
 			mutated = true
 		}
@@ -153,12 +278,13 @@ func applyPayloadConfigWithTrackedPathsForExecutorAndAuthDocWithHooks(cfg *confi
 			strippedToolChoicePath = buildPayloadPath(root, "tool_choice")
 		}
 	}
+	// Rules match the schema for the selected model. Record changes after stripping
+	// image tools so they can be reverted by path if a rule switches the model.
+	if codexUserAgent && !skipCodexIntNorm && NormalizeCodexToolIntegerTypesDocWithOptions(doc, headers, normalizationOptions) {
+		mutated = true
+	}
 
-	rules := cfg.Payload
-	hasPayloadRules := len(rules.Default) != 0 || len(rules.DefaultRaw) != 0 || len(rules.Override) != 0 || len(rules.OverrideRaw) != 0 || len(rules.Replace) != 0 || len(rules.Filter) != 0
 	if hasPayloadRules {
-		model = strings.TrimSpace(model)
-		candidates := payloadModelCandidates(model, requestedModel, sourceModelIDs...)
 		if len(candidates) > 0 {
 			toolsPath := buildPayloadPath(root, "tools")
 			toolChoicePath := buildPayloadPath(root, "tool_choice")
@@ -172,8 +298,14 @@ func applyPayloadConfigWithTrackedPathsForExecutorAndAuthDocWithHooks(cfg *confi
 			origTools := ojson.GetBytesNoCopy(original, toolsPath)
 			originalHadEmptyTools := len(original) > 0 && origTools.Exists() && origTools.IsArray() && len(origTools.Array()) == 0
 			userWroteToolChoice := false
+			var userWrittenPaths []string
+			modelWritten := false
 			noteRuleWrite := func(resolvedPath string) {
 				markTouched(resolvedPath)
+				if mayRewriteModel {
+					userWrittenPaths = append(userWrittenPaths, resolvedPath)
+					modelWritten = modelWritten || payloadRuleTargetsPath(resolvedPath, modelPath)
+				}
 				if toolChoicePath != "" && payloadRuleTargetsPath(resolvedPath, toolChoicePath) {
 					userWroteToolChoice = true
 					return
@@ -192,6 +324,40 @@ func applyPayloadConfigWithTrackedPathsForExecutorAndAuthDocWithHooks(cfg *confi
 				if elemIdx, errIdx := strconv.Atoi(rest); errIdx == nil && elemIdx == autoInjectedToolIdx {
 					autoInjectedToolIdx = -1
 				}
+			}
+			reconcileCodexIntNorm := func() {
+				if !modelWritten {
+					return
+				}
+				modelWritten = false
+				effectiveModel := model
+				if modelNode := doc.Get(modelPath); modelNode.Type == ojson.String {
+					if trimmed := strings.TrimSpace(modelNode.String()); trimmed != "" {
+						effectiveModel = trimmed
+					}
+				}
+				skip := isCopilotOpenAIModel(effectiveModel)
+				if skip == skipCodexIntNorm {
+					return
+				}
+				skipCodexIntNorm = skip
+				if !skip {
+					normalizationOptions.ShouldSkip = func(typePath string) bool {
+						return userTouchedPayloadPath(userWrittenPaths, typePath)
+					}
+					if NormalizeCodexToolIntegerTypesDocWithOptions(doc, headers, normalizationOptions) {
+						mutated = true
+					}
+					return
+				}
+				for slotPath, prevRaw := range normalizedSlots {
+					if !userTouchedPayloadPath(userWrittenPaths, slotPath) && doc.Get(slotPath).Exists() {
+						if errSet := doc.SetRaw(slotPath, prevRaw); errSet == nil {
+							mutated = true
+						}
+					}
+				}
+				clear(normalizedSlots)
 			}
 			noteRuleDelete := func(resolvedPath string) {
 				if autoInjectedToolIdx < 0 || toolsPath == "" || !payloadRuleTargetsPath(resolvedPath, toolsPath) {
@@ -392,6 +558,8 @@ func applyPayloadConfigWithTrackedPathsForExecutorAndAuthDocWithHooks(cfg *confi
 					}
 				}
 			}
+			// Reconcile model-sensitive schemas before Replace and Filter inspect them.
+			reconcileCodexIntNorm()
 			// Replace selected strings after overrides and before final field deletion.
 			for i := range rules.Replace {
 				rule := &rules.Replace[i]
@@ -400,6 +568,7 @@ func applyPayloadConfigWithTrackedPathsForExecutorAndAuthDocWithHooks(cfg *confi
 				}
 				if replacePayloadTextDoc(doc, protocol, root, rule, i, noteRuleWrite) {
 					mutated = true
+					reconcileCodexIntNorm()
 				}
 			}
 			// Apply filter rules: remove matching paths from payload.
