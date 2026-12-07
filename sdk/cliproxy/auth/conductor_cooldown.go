@@ -4456,6 +4456,15 @@ func resultErrorFromError(err error) *Error {
 	return resultErr
 }
 
+func isImageGenerationDisabledResultError(err *Error) bool {
+	return err != nil && err.Code == ErrorCodeImageGenerationDisabled
+}
+
+func isImageGenerationDisabledError(err error) bool {
+	authErr, ok := errors.AsType[*Error](err)
+	return ok && isImageGenerationDisabledResultError(authErr)
+}
+
 // shouldSkipCredentialCooldown reports failures that must not mark auth/model cooling.
 // Connection lifecycle is intentionally separate from request_scoped so transport
 // drops do not also stop credential rotation via isRequestInvalidError.
@@ -4470,6 +4479,7 @@ func shouldSkipCredentialCooldown(err *Error) bool {
 		return true
 	}
 	return isRequestScopedResultError(err) ||
+		isImageGenerationDisabledResultError(err) ||
 		isConnectionLifecycleResultError(err) ||
 		isTransientTransportResultError(err) ||
 		isStreamTruncatedResultError(err)
@@ -6055,6 +6065,9 @@ func isRequestInvalidError(err error) bool {
 		// A truncated accepted stream must stop here: the generation was
 		// already submitted and must not be replayed on another credential.
 		return true
+	}
+	if isImageGenerationDisabledError(err) {
+		return false
 	}
 	if isRequestScopedError(err) {
 		return true
