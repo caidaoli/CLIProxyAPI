@@ -41,6 +41,7 @@ func convertInteractionsRequestToAntigravity(modelName string, inputRawJSON []by
 	}
 	if isClaude {
 		translatorcommon.SanitizeAntigravityClaudeGeminiRequestSignaturesDoc(modelName, outDoc)
+		translatorcommon.EnsureAntigravityClaudeFunctionCallIDsDoc(modelName, outDoc)
 	}
 	attachDefaultAntigravitySafetySettingsDoc(outDoc)
 	translatorcommon.NormalizeAntigravityRequestDoc(outDoc)
