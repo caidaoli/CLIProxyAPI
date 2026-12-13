@@ -1928,7 +1928,7 @@ func (m *Manager) findAllAntigravityCreditsCandidateAuths(ctx context.Context, r
 		return nil, nil
 	}
 	for _, auth := range m.auths {
-		if !antigravityCreditsAllowsCredential(auth, now) {
+		if hasActiveAntigravityCredentialLockout(auth, now) {
 			continue
 		}
 		if _, refused := refusedAuths[auth.ID]; refused {

@@ -10,8 +10,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/antigravity"
-	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	internalusage "github.com/router-for-me/CLIProxyAPI/v8/internal/usage"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	coreusage "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
@@ -583,28 +581,24 @@ func TestManagerAutoRefreshDeletesRejectedGrantAtAccessTokenExpiry(t *testing.T)
 	t.Cleanup(func() { SetDeleteUnauthorizedAuth(false) })
 
 	for _, tc := range []struct {
-		name, provider, refreshMode string
-		refreshErr                  error
+		name       string
+		refreshErr error
 	}{
-		{"codex_unauthorized", "codex", "", &refreshOAuthError{status: http.StatusUnauthorized, code: "refresh_token_expired", message: "refresh_token_expired"}},
-		{"codex_bad_request", "codex", "", &refreshOAuthError{status: http.StatusBadRequest, code: "refresh_token_expired", message: "refresh_token_expired"}},
-		{"antigravity_lazy", "antigravity", "lazy", antigravity.TerminalOAuthGrantError("invalid_grant")},
+		{"codex_unauthorized", &refreshOAuthError{status: http.StatusUnauthorized, code: "refresh_token_expired", message: "refresh_token_expired"}},
+		{"codex_bad_request", &refreshOAuthError{status: http.StatusBadRequest, code: "refresh_token_expired", message: "refresh_token_expired"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			store := newBlockingDeleteStore()
 			close(store.allowDelete)
 			manager := NewManager(store, nil, nil)
-			cfg := &internalconfig.Config{}
-			cfg.Antigravity.RefreshMode = tc.refreshMode
-			manager.SetConfig(cfg)
 			executor := &oauthRefreshFailureExecutor{
-				schedulerProviderTestExecutor: schedulerProviderTestExecutor{provider: tc.provider},
+				schedulerProviderTestExecutor: schedulerProviderTestExecutor{provider: "codex"},
 				err:                           tc.refreshErr,
 			}
 			manager.RegisterExecutor(executor)
 			auth := &Auth{
 				ID:       "rejected-grant-expiry",
-				Provider: tc.provider,
+				Provider: "codex",
 				Status:   StatusActive,
 				Metadata: map[string]any{
 					"access_token":  "still-valid-token",

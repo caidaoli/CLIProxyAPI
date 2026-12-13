@@ -48,13 +48,13 @@ func TestAntigravityTerminalGrantResultPreservesUsableCredential(t *testing.T) {
 	t.Cleanup(func() { SetDeleteUnauthorizedAuth(false) })
 
 	for _, tc := range []struct {
-		name          string
-		rotatedField  string
-		wantRejection bool
+		name              string
+		rotatedField      string
+		wantRejectedGrant string
 	}{
-		{name: "same_credential", wantRejection: true},
-		{name: "rotated_access_token", rotatedField: "access_token", wantRejection: true},
-		{name: "rotated_refresh_token", rotatedField: "refresh_token"},
+		{name: "same_credential", wantRejectedGrant: "original-grant"},
+		{name: "rotated_access_token", rotatedField: "access_token"},
+		{name: "rotated_refresh_token", rotatedField: "refresh_token", wantRejectedGrant: "replacement"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			store := &deleteTrackingStore{}
@@ -93,8 +93,9 @@ func TestAntigravityTerminalGrantResultPreservesUsableCredential(t *testing.T) {
 			if current.Unavailable || !current.HasValidAccessToken(time.Now()) || current.ModelStates[model] != nil {
 				t.Fatalf("terminal refresh rejection blocked inference: unavailable = %v, model state = %+v", current.Unavailable, current.ModelStates[model])
 			}
-			if current.RequiresSignIn != tc.wantRejection || (current.RefreshError != nil) != tc.wantRejection || (current.RejectedRefreshToken == "original-grant") != tc.wantRejection {
-				t.Fatalf("unexpected grant state: sign-in = %v, refresh error = %v, original rejected = %v", current.RequiresSignIn, current.RefreshError, current.RejectedRefreshToken == "original-grant")
+			wantRejection := tc.wantRejectedGrant != ""
+			if current.RequiresSignIn != wantRejection || (current.RefreshError != nil) != wantRejection || current.RejectedRefreshToken != tc.wantRejectedGrant {
+				t.Fatalf("unexpected grant state: sign-in = %v, refresh error = %v, expected grant matched = %v", current.RequiresSignIn, current.RefreshError, current.RejectedRefreshToken == tc.wantRejectedGrant)
 			}
 		})
 	}

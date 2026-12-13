@@ -7,7 +7,6 @@ import (
 	"testing"
 
 	"github.com/MoeForge/moego/ojson"
-	translatorcommon "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/common"
 )
 
 func TestConvertGeminiRequestToAntigravity_ClaudeSynthesizesMissingToolIDs(t *testing.T) {
@@ -37,7 +36,7 @@ func TestConvertGeminiRequestToAntigravity_ClaudeSynthesizesMissingToolIDs(t *te
 func TestEnsureAntigravityClaudeFunctionCallIDsDoc_FastPathPreservesExistingIDs(t *testing.T) {
 	input := []byte(`{"request":{"contents":[{"role":"user","parts":[{"text":"hi"}]},{"role":"model","parts":[{"functionCall":{"id":"toolu_vrtx_01ABC","name":"read_file","args":{"path":"/etc/hostname"}}}]},{"role":"user","parts":[{"functionResponse":{"id":"toolu_vrtx_01ABC","name":"read_file","response":{"output":"host"}}}]}]}}`)
 	doc := ojson.NewDoc(input)
-	if changed := translatorcommon.EnsureAntigravityClaudeFunctionCallIDsDoc("claude-sonnet-5-5-high", doc); changed {
+	if changed := EnsureAntigravityClaudeFunctionCallIDsDoc("claude-sonnet-5-5-high", doc); changed {
 		t.Fatalf("expected fast-path no-op (changed=false), got true; doc=%s", doc.String())
 	}
 	if !bytes.Equal(doc.Bytes(), input) {
@@ -49,7 +48,7 @@ func TestEnsureAntigravityClaudeFunctionCallIDsDoc_SkipsNonClaudeModels(t *testi
 	input := []byte(`{"request":{"contents":[{"role":"model","parts":[{"functionCall":{"name":"run","args":{}}}]},{"role":"user","parts":[{"functionResponse":{"name":"run","response":{"output":"ok"}}}]}]}}`)
 	for _, model := range []string{"gemini-3-pro-preview", "gemini-4-carbon-high", ""} {
 		doc := ojson.NewDoc(input)
-		if changed := translatorcommon.EnsureAntigravityClaudeFunctionCallIDsDoc(model, doc); changed {
+		if changed := EnsureAntigravityClaudeFunctionCallIDsDoc(model, doc); changed {
 			t.Fatalf("model %q should not synthesize IDs, got changed=true; doc=%s", model, doc.String())
 		}
 		if ojson.GetBytesNoCopy(doc.Bytes(), "request.contents.0.parts.0.functionCall.id").Exists() {
@@ -62,7 +61,7 @@ func TestEnsureAntigravityClaudeFunctionCallIDsDoc_AnthropicAliases(t *testing.T
 	input := []byte(`{"request":{"contents":[{"role":"model","parts":[{"functionCall":{"name":"run","args":{}}}]},{"role":"user","parts":[{"functionResponse":{"name":"run","response":{"output":"ok"}}}]}]}}`)
 	for _, model := range []string{"claude-sonnet-5-5-high", "sonnet-5-5", "opus-5-5-high", "haiku-4-5", "fable-5", "anthropic/claude-sonnet-5-5"} {
 		doc := ojson.NewDoc(input)
-		if changed := translatorcommon.EnsureAntigravityClaudeFunctionCallIDsDoc(model, doc); !changed {
+		if changed := EnsureAntigravityClaudeFunctionCallIDsDoc(model, doc); !changed {
 			t.Fatalf("model %q expected changed=true", model)
 		}
 		out := doc.Bytes()
@@ -78,7 +77,7 @@ func TestEnsureAntigravityClaudeFunctionCallIDsDoc_ParallelCalls(t *testing.T) {
 	t.Run("distinct names out-of-order responses", func(t *testing.T) {
 		input := []byte(`{"request":{"contents":[{"role":"model","parts":[{"functionCall":{"name":"tool_a","args":{}}},{"functionCall":{"name":"tool_b","args":{}}}]},{"role":"user","parts":[{"functionResponse":{"name":"tool_b","response":{"output":"b"}}},{"functionResponse":{"name":"tool_a","response":{"output":"a"}}}]}]}}`)
 		doc := ojson.NewDoc(input)
-		if !translatorcommon.EnsureAntigravityClaudeFunctionCallIDsDoc("claude-sonnet-5-5-high", doc) {
+		if !EnsureAntigravityClaudeFunctionCallIDsDoc("claude-sonnet-5-5-high", doc) {
 			t.Fatal("expected changed=true")
 		}
 		out := doc.Bytes()
@@ -97,7 +96,7 @@ func TestEnsureAntigravityClaudeFunctionCallIDsDoc_ParallelCalls(t *testing.T) {
 	t.Run("same-name parallel calls preserve FIFO order", func(t *testing.T) {
 		input := []byte(`{"request":{"contents":[{"role":"model","parts":[{"functionCall":{"name":"read","args":{"p":"1"}}},{"functionCall":{"name":"read","args":{"p":"2"}}}]},{"role":"user","parts":[{"functionResponse":{"name":"read","response":{"output":"r1"}}},{"functionResponse":{"name":"read","response":{"output":"r2"}}}]}]}}`)
 		doc := ojson.NewDoc(input)
-		if !translatorcommon.EnsureAntigravityClaudeFunctionCallIDsDoc("claude-sonnet-5-5-high", doc) {
+		if !EnsureAntigravityClaudeFunctionCallIDsDoc("claude-sonnet-5-5-high", doc) {
 			t.Fatal("expected changed=true")
 		}
 		out := doc.Bytes()
@@ -118,7 +117,7 @@ func TestEnsureAntigravityClaudeFunctionCallIDsDoc_PartialIDs(t *testing.T) {
 	t.Run("call has ID and response omits ID", func(t *testing.T) {
 		input := []byte(`{"request":{"contents":[{"role":"model","parts":[{"functionCall":{"id":"toolu_existing","name":"run","args":{}}}]},{"role":"user","parts":[{"functionResponse":{"name":"run","response":{"output":"ok"}}}]}]}}`)
 		doc := ojson.NewDoc(input)
-		if !translatorcommon.EnsureAntigravityClaudeFunctionCallIDsDoc("claude-sonnet-5-5-high", doc) {
+		if !EnsureAntigravityClaudeFunctionCallIDsDoc("claude-sonnet-5-5-high", doc) {
 			t.Fatal("expected changed=true")
 		}
 		out := doc.Bytes()
@@ -133,7 +132,7 @@ func TestEnsureAntigravityClaudeFunctionCallIDsDoc_PartialIDs(t *testing.T) {
 	t.Run("call omits ID and response has ID reconciles onto call", func(t *testing.T) {
 		input := []byte(`{"request":{"contents":[{"role":"model","parts":[{"functionCall":{"name":"run","args":{}}}]},{"role":"user","parts":[{"functionResponse":{"id":"toolu_resp_only","name":"run","response":{"output":"ok"}}}]}]}}`)
 		doc := ojson.NewDoc(input)
-		if !translatorcommon.EnsureAntigravityClaudeFunctionCallIDsDoc("claude-sonnet-5-5-high", doc) {
+		if !EnsureAntigravityClaudeFunctionCallIDsDoc("claude-sonnet-5-5-high", doc) {
 			t.Fatal("expected changed=true")
 		}
 		out := doc.Bytes()
@@ -148,7 +147,7 @@ func TestEnsureAntigravityClaudeFunctionCallIDsDoc_PartialIDs(t *testing.T) {
 	t.Run("same-name calls [A, B] with responses [no ID, B] reserves explicit B first", func(t *testing.T) {
 		input := []byte(`{"request":{"contents":[{"role":"model","parts":[{"functionCall":{"id":"id_A","name":"read","args":{"p":"1"}}},{"functionCall":{"id":"id_B","name":"read","args":{"p":"2"}}}]},{"role":"user","parts":[{"functionResponse":{"name":"read","response":{"output":"r1"}}},{"functionResponse":{"id":"id_B","name":"read","response":{"output":"r2"}}}]}]}}`)
 		doc := ojson.NewDoc(input)
-		if !translatorcommon.EnsureAntigravityClaudeFunctionCallIDsDoc("claude-sonnet-5-5-high", doc) {
+		if !EnsureAntigravityClaudeFunctionCallIDsDoc("claude-sonnet-5-5-high", doc) {
 			t.Fatal("expected changed=true")
 		}
 		out := doc.Bytes()
@@ -163,7 +162,7 @@ func TestEnsureAntigravityClaudeFunctionCallIDsDoc_PartialIDs(t *testing.T) {
 	t.Run("same-name calls [no ID, B] with responses [A, no ID] pairs cleanly", func(t *testing.T) {
 		input := []byte(`{"request":{"contents":[{"role":"model","parts":[{"functionCall":{"name":"read","args":{"p":"1"}}},{"functionCall":{"id":"id_B","name":"read","args":{"p":"2"}}}]},{"role":"user","parts":[{"functionResponse":{"id":"id_A","name":"read","response":{"output":"r1"}}},{"functionResponse":{"name":"read","response":{"output":"r2"}}}]}]}}`)
 		doc := ojson.NewDoc(input)
-		if !translatorcommon.EnsureAntigravityClaudeFunctionCallIDsDoc("claude-sonnet-5-5-high", doc) {
+		if !EnsureAntigravityClaudeFunctionCallIDsDoc("claude-sonnet-5-5-high", doc) {
 			t.Fatal("expected changed=true")
 		}
 		out := doc.Bytes()
@@ -184,7 +183,7 @@ func TestEnsureAntigravityClaudeFunctionCallIDsDoc_PartialIDs(t *testing.T) {
 	t.Run("response-only ID already owned by another call is not duplicated onto ID-less call", func(t *testing.T) {
 		input := []byte(`{"request":{"contents":[{"role":"model","parts":[{"functionCall":{"id":"dup","name":"read","args":{}}},{"functionCall":{"name":"read","args":{}}}]},{"role":"user","parts":[{"functionResponse":{"id":"dup","name":"read","response":{"output":"1"}}},{"functionResponse":{"id":"dup","name":"read","response":{"output":"2"}}}]}]}}`)
 		doc := ojson.NewDoc(input)
-		if !translatorcommon.EnsureAntigravityClaudeFunctionCallIDsDoc("claude-sonnet-5-5-high", doc) {
+		if !EnsureAntigravityClaudeFunctionCallIDsDoc("claude-sonnet-5-5-high", doc) {
 			t.Fatal("expected changed=true")
 		}
 		out := doc.Bytes()
@@ -197,7 +196,7 @@ func TestEnsureAntigravityClaudeFunctionCallIDsDoc_PartialIDs(t *testing.T) {
 	t.Run("same-name ID-less calls with responses [no ID, B] preserve FIFO order", func(t *testing.T) {
 		input := []byte(`{"request":{"contents":[{"role":"model","parts":[{"functionCall":{"name":"read","args":{"path":"a"}}},{"functionCall":{"name":"read","args":{"path":"b"}}}]},{"role":"user","parts":[{"functionResponse":{"name":"read","response":{"output":"content_a"}}},{"functionResponse":{"id":"B","name":"read","response":{"output":"content_b"}}}]}]}}`)
 		doc := ojson.NewDoc(input)
-		if !translatorcommon.EnsureAntigravityClaudeFunctionCallIDsDoc("claude-sonnet-5-5-high", doc) {
+		if !EnsureAntigravityClaudeFunctionCallIDsDoc("claude-sonnet-5-5-high", doc) {
 			t.Fatal("expected changed=true")
 		}
 		out := doc.Bytes()
@@ -216,7 +215,7 @@ func TestEnsureAntigravityClaudeFunctionCallIDsDoc_PartialIDs(t *testing.T) {
 	t.Run("two ID-less same-name calls with one named anonymous response and one nameless ID response", func(t *testing.T) {
 		input := []byte(`{"request":{"contents":[{"role":"model","parts":[{"functionCall":{"name":"read","args":{"path":"a"}}},{"functionCall":{"name":"read","args":{"path":"b"}}}]},{"role":"user","parts":[{"functionResponse":{"name":"read","response":{"output":"content_a"}}},{"functionResponse":{"id":"B","name":"","response":{"output":"content_b"}}}]}]}}`)
 		doc := ojson.NewDoc(input)
-		if !translatorcommon.EnsureAntigravityClaudeFunctionCallIDsDoc("claude-sonnet-5-5-high", doc) {
+		if !EnsureAntigravityClaudeFunctionCallIDsDoc("claude-sonnet-5-5-high", doc) {
 			t.Fatal("expected changed=true")
 		}
 		out := doc.Bytes()
@@ -235,7 +234,7 @@ func TestEnsureAntigravityClaudeFunctionCallIDsDoc_PartialIDs(t *testing.T) {
 	t.Run("same-name calls [no ID, A] with responses [no ID, B] preserve full pairing without stranding explicit IDs", func(t *testing.T) {
 		input := []byte(`{"request":{"contents":[{"role":"model","parts":[{"functionCall":{"name":"read","args":{"path":"1"}}},{"functionCall":{"id":"A","name":"read","args":{"path":"2"}}}]},{"role":"user","parts":[{"functionResponse":{"name":"read","response":{"output":"r1"}}},{"functionResponse":{"id":"B","name":"read","response":{"output":"r2"}}}]}]}}`)
 		doc := ojson.NewDoc(input)
-		if !translatorcommon.EnsureAntigravityClaudeFunctionCallIDsDoc("claude-sonnet-5-5-high", doc) {
+		if !EnsureAntigravityClaudeFunctionCallIDsDoc("claude-sonnet-5-5-high", doc) {
 			t.Fatal("expected changed=true")
 		}
 		out := doc.Bytes()
@@ -251,7 +250,7 @@ func TestEnsureAntigravityClaudeFunctionCallIDsDoc_PartialIDs(t *testing.T) {
 	t.Run("three same-name calls [no ID, no ID, A] with responses [no ID, no ID, B] keep FIFO where safe and preserve full pairing", func(t *testing.T) {
 		input := []byte(`{"request":{"contents":[{"role":"model","parts":[{"functionCall":{"name":"read","args":{"path":"1"}}},{"functionCall":{"name":"read","args":{"path":"2"}}},{"functionCall":{"id":"A","name":"read","args":{"path":"3"}}}]},{"role":"user","parts":[{"functionResponse":{"name":"read","response":{"output":"r1"}}},{"functionResponse":{"name":"read","response":{"output":"r2"}}},{"functionResponse":{"id":"B","name":"read","response":{"output":"r3"}}}]}]}}`)
 		doc := ojson.NewDoc(input)
-		if !translatorcommon.EnsureAntigravityClaudeFunctionCallIDsDoc("claude-sonnet-5-5-high", doc) {
+		if !EnsureAntigravityClaudeFunctionCallIDsDoc("claude-sonnet-5-5-high", doc) {
 			t.Fatal("expected changed=true")
 		}
 		out := doc.Bytes()
@@ -272,7 +271,7 @@ func TestEnsureAntigravityClaudeFunctionCallIDsDoc_PartialIDs(t *testing.T) {
 	t.Run("nameless fallback [no ID, A] with responses [no ID, B] preserves full pairing", func(t *testing.T) {
 		input := []byte(`{"request":{"contents":[{"role":"model","parts":[{"functionCall":{"name":"read","args":{"path":"1"}}},{"functionCall":{"id":"A","name":"read","args":{"path":"2"}}}]},{"role":"user","parts":[{"functionResponse":{"name":"","response":{"output":"r1"}}},{"functionResponse":{"id":"B","name":"","response":{"output":"r2"}}}]}]}}`)
 		doc := ojson.NewDoc(input)
-		if !translatorcommon.EnsureAntigravityClaudeFunctionCallIDsDoc("claude-sonnet-5-5-high", doc) {
+		if !EnsureAntigravityClaudeFunctionCallIDsDoc("claude-sonnet-5-5-high", doc) {
 			t.Fatal("expected changed=true")
 		}
 		out := doc.Bytes()
@@ -288,7 +287,7 @@ func TestEnsureAntigravityClaudeFunctionCallIDsDoc_PartialIDs(t *testing.T) {
 	t.Run("same-name calls [no ID, A] with named then nameless ID-less responses preserve FIFO order", func(t *testing.T) {
 		input := []byte(`{"request":{"contents":[{"role":"model","parts":[{"functionCall":{"name":"read","args":{"path":"a"}}},{"functionCall":{"id":"A","name":"read","args":{"path":"b"}}}]},{"role":"user","parts":[{"functionResponse":{"name":"read","response":{"output":"content_a"}}},{"functionResponse":{"name":"","response":{"output":"content_b"}}}]}]}}`)
 		doc := ojson.NewDoc(input)
-		if !translatorcommon.EnsureAntigravityClaudeFunctionCallIDsDoc("claude-sonnet-5-5-high", doc) {
+		if !EnsureAntigravityClaudeFunctionCallIDsDoc("claude-sonnet-5-5-high", doc) {
 			t.Fatal("expected changed=true")
 		}
 		out := doc.Bytes()
@@ -307,7 +306,7 @@ func TestEnsureAntigravityClaudeFunctionCallIDsDoc_PartialIDs(t *testing.T) {
 	t.Run("same-name calls [no ID, A] with named anonymous response and nameless B response preserve full pairing", func(t *testing.T) {
 		input := []byte(`{"request":{"contents":[{"role":"model","parts":[{"functionCall":{"name":"read","args":{"path":"a"}}},{"functionCall":{"id":"A","name":"read","args":{"path":"b"}}}]},{"role":"user","parts":[{"functionResponse":{"name":"read","response":{"output":"content_a"}}},{"functionResponse":{"id":"B","name":"","response":{"output":"content_b"}}}]}]}}`)
 		doc := ojson.NewDoc(input)
-		if !translatorcommon.EnsureAntigravityClaudeFunctionCallIDsDoc("claude-sonnet-5-5-high", doc) {
+		if !EnsureAntigravityClaudeFunctionCallIDsDoc("claude-sonnet-5-5-high", doc) {
 			t.Fatal("expected changed=true")
 		}
 		out := doc.Bytes()
@@ -323,7 +322,7 @@ func TestEnsureAntigravityClaudeFunctionCallIDsDoc_PartialIDs(t *testing.T) {
 	t.Run("unrelated named tool with mismatched explicit IDs does not disrupt exact-name pairing", func(t *testing.T) {
 		input := []byte(`{"request":{"contents":[{"role":"model","parts":[{"functionCall":{"name":"tool_a","args":{}}},{"functionCall":{"id":"B","name":"tool_b","args":{}}}]},{"role":"user","parts":[{"functionResponse":{"name":"tool_a","response":{"output":"a"}}},{"functionResponse":{"id":"X","name":"tool_b","response":{"output":"b"}}}]}]}}`)
 		doc := ojson.NewDoc(input)
-		if !translatorcommon.EnsureAntigravityClaudeFunctionCallIDsDoc("claude-sonnet-5-5-high", doc) {
+		if !EnsureAntigravityClaudeFunctionCallIDsDoc("claude-sonnet-5-5-high", doc) {
 			t.Fatal("expected changed=true")
 		}
 		out := doc.Bytes()
@@ -342,7 +341,7 @@ func TestEnsureAntigravityClaudeFunctionCallIDsDoc_PartialIDs(t *testing.T) {
 	t.Run("same-name calls [no ID, A] with nameless then named ID-less responses preserve FIFO order", func(t *testing.T) {
 		input := []byte(`{"request":{"contents":[{"role":"model","parts":[{"functionCall":{"name":"read","args":{"path":"a"}}},{"functionCall":{"id":"A","name":"read","args":{"path":"b"}}}]},{"role":"user","parts":[{"functionResponse":{"name":"","response":{"output":"content_a"}}},{"functionResponse":{"name":"read","response":{"output":"content_b"}}}]}]}}`)
 		doc := ojson.NewDoc(input)
-		if !translatorcommon.EnsureAntigravityClaudeFunctionCallIDsDoc("claude-sonnet-5-5-high", doc) {
+		if !EnsureAntigravityClaudeFunctionCallIDsDoc("claude-sonnet-5-5-high", doc) {
 			t.Fatal("expected changed=true")
 		}
 		out := doc.Bytes()
@@ -361,7 +360,7 @@ func TestEnsureAntigravityClaudeFunctionCallIDsDoc_PartialIDs(t *testing.T) {
 	t.Run("same-name ID-less calls with nameless B response then named anonymous response preserve FIFO order", func(t *testing.T) {
 		input := []byte(`{"request":{"contents":[{"role":"model","parts":[{"functionCall":{"name":"read","args":{"path":"a"}}},{"functionCall":{"name":"read","args":{"path":"b"}}}]},{"role":"user","parts":[{"functionResponse":{"id":"B","name":"","response":{"output":"content_a"}}},{"functionResponse":{"name":"read","response":{"output":"content_b"}}}]}]}}`)
 		doc := ojson.NewDoc(input)
-		if !translatorcommon.EnsureAntigravityClaudeFunctionCallIDsDoc("claude-sonnet-5-5-high", doc) {
+		if !EnsureAntigravityClaudeFunctionCallIDsDoc("claude-sonnet-5-5-high", doc) {
 			t.Fatal("expected changed=true")
 		}
 		out := doc.Bytes()
@@ -396,7 +395,7 @@ func TestEnsureAntigravityClaudeFunctionCallIDsDoc_PartialIDs(t *testing.T) {
 			`{"functionResponse":{"name":"","response":{"output":"content_a"}}},{"functionResponse":{"name":"read","response":{"output":"content_b"}}}`,
 		)
 		doc1 := ojson.NewDoc(input1)
-		if !translatorcommon.EnsureAntigravityClaudeFunctionCallIDsDoc("claude-sonnet-5-5-high", doc1) {
+		if !EnsureAntigravityClaudeFunctionCallIDsDoc("claude-sonnet-5-5-high", doc1) {
 			t.Fatal("expected changed=true for case 1")
 		}
 		out1 := doc1.Bytes()
@@ -414,7 +413,7 @@ func TestEnsureAntigravityClaudeFunctionCallIDsDoc_PartialIDs(t *testing.T) {
 			`{"functionResponse":{"name":"read","response":{"output":"content_a"}}},{"functionResponse":{"id":"B","name":"read","response":{"output":"content_b"}}}`,
 		)
 		doc2 := ojson.NewDoc(input2)
-		if !translatorcommon.EnsureAntigravityClaudeFunctionCallIDsDoc("claude-sonnet-5-5-high", doc2) {
+		if !EnsureAntigravityClaudeFunctionCallIDsDoc("claude-sonnet-5-5-high", doc2) {
 			t.Fatal("expected changed=true for case 2")
 		}
 		out2 := doc2.Bytes()
@@ -441,7 +440,7 @@ func TestEnsureAntigravityClaudeFunctionCallIDsDoc_PartialIDs(t *testing.T) {
 		}
 		input := []byte(`{"request":{"contents":[{"role":"model","parts":[` + callsBuf.String() + `]},{"role":"user","parts":[` + respsBuf.String() + `]}]}}`)
 		doc := ojson.NewDoc(input)
-		if !translatorcommon.EnsureAntigravityClaudeFunctionCallIDsDoc("claude-sonnet-5-5-high", doc) {
+		if !EnsureAntigravityClaudeFunctionCallIDsDoc("claude-sonnet-5-5-high", doc) {
 			t.Fatal("expected changed=true")
 		}
 		out := doc.Bytes()
@@ -473,7 +472,7 @@ func TestEnsureAntigravityClaudeFunctionCallIDsDoc_PartialIDs(t *testing.T) {
 	t.Run("duplicate explicit response IDs pick earliest best match through group node", func(t *testing.T) {
 		input := []byte(`{"request":{"contents":[{"role":"model","parts":[{"functionCall":{"name":"read","args":{"p":"1"}}},{"functionCall":{"name":"read","args":{"p":"2"}}}]},{"role":"user","parts":[{"functionResponse":{"name":"read","response":{"output":"1"}}},{"functionResponse":{"id":"B","name":"read","response":{"output":"2"}}},{"functionResponse":{"id":"B","name":"read","response":{"output":"3"}}}]}]}}`)
 		doc := ojson.NewDoc(input)
-		if !translatorcommon.EnsureAntigravityClaudeFunctionCallIDsDoc("claude-sonnet-5-5-high", doc) {
+		if !EnsureAntigravityClaudeFunctionCallIDsDoc("claude-sonnet-5-5-high", doc) {
 			t.Fatal("expected changed=true")
 		}
 		out := doc.Bytes()
@@ -502,7 +501,7 @@ func TestEnsureAntigravityClaudeFunctionCallIDsDoc_CollisionAvoidanceAndExchange
 	]}}`)
 
 	doc := ojson.NewDoc(input)
-	if !translatorcommon.EnsureAntigravityClaudeFunctionCallIDsDoc("claude-sonnet-5-5-high", doc) {
+	if !EnsureAntigravityClaudeFunctionCallIDsDoc("claude-sonnet-5-5-high", doc) {
 		t.Fatal("expected changed=true")
 	}
 	out := doc.Bytes()
@@ -536,7 +535,7 @@ func TestEnsureAntigravityClaudeFunctionCallIDsDoc_ConsecutiveModelCallContents(
 			{"role":"user","parts":[{"functionResponse":{"name":"b","response":{"output":"2"}}}]}
 		]}}`)
 		doc := ojson.NewDoc(input)
-		if !translatorcommon.EnsureAntigravityClaudeFunctionCallIDsDoc("claude-sonnet-5-5-high", doc) {
+		if !EnsureAntigravityClaudeFunctionCallIDsDoc("claude-sonnet-5-5-high", doc) {
 			t.Fatal("expected changed=true")
 		}
 		out := doc.Bytes()
@@ -592,7 +591,7 @@ func TestEnsureAntigravityClaudeFunctionCallIDsDoc_EdgeCases(t *testing.T) {
 			]}
 		]}}`)
 		doc := ojson.NewDoc(input)
-		if !translatorcommon.EnsureAntigravityClaudeFunctionCallIDsDoc("claude-sonnet-5-5-high", doc) {
+		if !EnsureAntigravityClaudeFunctionCallIDsDoc("claude-sonnet-5-5-high", doc) {
 			t.Fatal("expected changed=true")
 		}
 		out := doc.Bytes()
@@ -613,7 +612,7 @@ func TestEnsureAntigravityClaudeFunctionCallIDsDoc_EdgeCases(t *testing.T) {
 	t.Run("whitespace-only existing IDs on both sides stay untouched on fast path", func(t *testing.T) {
 		input := []byte(`{"request":{"contents":[{"role":"model","parts":[{"functionCall":{"id":"   ","name":"t","args":{}}}]},{"role":"user","parts":[{"functionResponse":{"id":"   ","name":"t","response":{"output":"ok"}}}]}]}}`)
 		doc := ojson.NewDoc(input)
-		if changed := translatorcommon.EnsureAntigravityClaudeFunctionCallIDsDoc("claude-sonnet-5-5-high", doc); changed {
+		if changed := EnsureAntigravityClaudeFunctionCallIDsDoc("claude-sonnet-5-5-high", doc); changed {
 			t.Fatalf("expected changed=false for whitespace-only non-empty string IDs, got true: %s", doc.String())
 		}
 		if !bytes.Equal(doc.Bytes(), input) {
@@ -627,7 +626,7 @@ func TestEnsureAntigravityClaudeFunctionCallIDsDoc_EdgeCases(t *testing.T) {
 			{"role":"user","parts":[{"function_response":{"name":"run","response":{"output":"ok"}}}]}
 		]}}`)
 		doc := ojson.NewDoc(input)
-		if !translatorcommon.EnsureAntigravityClaudeFunctionCallIDsDoc("claude-sonnet-5-5-high", doc) {
+		if !EnsureAntigravityClaudeFunctionCallIDsDoc("claude-sonnet-5-5-high", doc) {
 			t.Fatal("expected changed=true")
 		}
 		out := doc.Bytes()
@@ -647,7 +646,7 @@ func TestEnsureAntigravityClaudeFunctionCallIDsDoc_EdgeCases(t *testing.T) {
 			{"role":"user","parts":[{"functionResponse":{"name":"run","response":{"output":"ok"}}}]}
 		]}}`)
 		doc := ojson.NewDoc(input)
-		if !translatorcommon.EnsureAntigravityClaudeFunctionCallIDsDoc("claude-sonnet-5-5-high", doc) {
+		if !EnsureAntigravityClaudeFunctionCallIDsDoc("claude-sonnet-5-5-high", doc) {
 			t.Fatal("expected changed=true")
 		}
 		out := doc.Bytes()
@@ -663,7 +662,7 @@ func TestEnsureAntigravityClaudeFunctionCallIDsDoc_EdgeCases(t *testing.T) {
 			{"role":"user","parts":[{"functionCall":{"name":"stray","args":{}}}]}
 		]}}`)
 		doc := ojson.NewDoc(input)
-		if translatorcommon.EnsureAntigravityClaudeFunctionCallIDsDoc("claude-sonnet-5-5-high", doc) {
+		if EnsureAntigravityClaudeFunctionCallIDsDoc("claude-sonnet-5-5-high", doc) {
 			t.Fatalf("expected user-role functionCall to be ignored, got %s", doc.String())
 		}
 	})
@@ -673,7 +672,7 @@ func TestEnsureAntigravityClaudeFunctionCallIDsDoc_EdgeCases(t *testing.T) {
 			{"role":"user","parts":[{"functionResponse":{"name":"orphan","response":{"output":"x"}}}]}
 		]}}`)
 		doc := ojson.NewDoc(input)
-		if !translatorcommon.EnsureAntigravityClaudeFunctionCallIDsDoc("claude-sonnet-5-5-high", doc) {
+		if !EnsureAntigravityClaudeFunctionCallIDsDoc("claude-sonnet-5-5-high", doc) {
 			t.Fatal("expected changed=true")
 		}
 		if got := ojson.GetBytesNoCopy(doc.Bytes(), "request.contents.0.parts.0.functionResponse.id").String(); got != "call_1" {
@@ -687,7 +686,7 @@ func TestEnsureAntigravityClaudeFunctionCallIDsDoc_EdgeCases(t *testing.T) {
 			{"role":"user","parts":[{"functionResponse":{"name":"read","response":{"output":"1"}}},{"functionResponse":{"id":"A","name":"read","response":{"output":"2"}}}]}
 		]}}`)
 		doc := ojson.NewDoc(input)
-		if !translatorcommon.EnsureAntigravityClaudeFunctionCallIDsDoc("claude-sonnet-5-5-high", doc) {
+		if !EnsureAntigravityClaudeFunctionCallIDsDoc("claude-sonnet-5-5-high", doc) {
 			t.Fatal("expected changed=true")
 		}
 		out := doc.Bytes()

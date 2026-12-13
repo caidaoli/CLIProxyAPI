@@ -30,7 +30,6 @@ type AICodeStagedState struct {
 	StagedEnabledCredits          bool
 	StagedEnabledCreditsRaw       string
 	StagedAICodeEnabledCreditsRaw string
-	initialAICodeCredits          ojson.Result
 }
 
 // AICodeFramingOptions configures structural v1alpha framing for
@@ -1198,8 +1197,8 @@ func resolveAICodeEffectiveCredits(v1InternalDoc *ojson.Doc, existingAICode ojso
 		} else if ectNonEmpty {
 			switch {
 			case aicodeBaseline != "" && !aicodeChanged && ectChanged:
-				if nativeCredits := opts.Staged.initialAICodeCredits; ectHasPaid && isNonEmptyJSONArray(nativeCredits) {
-					effective = mergeAICodeCreditsWithNonPaid(nativeCredits, reqECT)
+				if ectHasPaid {
+					effective = mergeAICodeCreditsWithNonPaid(aicodeEC, reqECT)
 				} else {
 					effective = reqECT
 				}
@@ -1294,6 +1293,9 @@ func resolveV1InternalEffectiveCredits(ctx context.Context, doc *ojson.Doc, omit
 				return aicodeEC, true
 			}
 			if ectChanged && !aicodeChanged {
+				if ectOverridden && !staged.StagedEnabledCredits && hasGoogleOneAICreditType(reqECT) {
+					return mergeAICodeCreditsWithNonPaid(aicodeEC, reqECT), true
+				}
 				return reqECT, true
 			}
 			if ectChanged && aicodeChanged {
@@ -1547,12 +1549,11 @@ func StageAntigravityAICodeDefaultsDoc(doc *ojson.Doc, opts AICodeFramingOptions
 		if isNonEmptyJSONArray(effectiveECT) {
 			staged.StagedEnabledCreditsRaw = effectiveECT.Raw
 		}
-		// Keep the validated AICode source before mirroring enabledCreditTypes onto it.
-		staged.initialAICodeCredits = doc.Get("request.aicode.enabledCredits")
-		if !isNonEmptyJSONArray(staged.initialAICodeCredits) {
-			staged.initialAICodeCredits = filteredValidCreditsResult(initialAICodeEC)
+		effectiveAICodeEC := doc.Get("request.aicode.enabledCredits")
+		if !isNonEmptyJSONArray(effectiveAICodeEC) {
+			effectiveAICodeEC = filteredValidCreditsResult(initialAICodeEC)
 		}
-		stagedCredits = mergeValidCreditArrays(effectiveECT, staged.initialAICodeCredits)
+		stagedCredits = mergeValidCreditArrays(effectiveECT, effectiveAICodeEC)
 	}
 
 	if effectiveExp == "" && hasGoogleOneCredit && !opts.DisableCreditFallback {

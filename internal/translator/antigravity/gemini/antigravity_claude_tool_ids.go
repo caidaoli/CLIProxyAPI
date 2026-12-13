@@ -1,10 +1,11 @@
-package common
+package gemini
 
 import (
 	"fmt"
 	"strings"
 
 	"github.com/MoeForge/moego/ojson"
+	translatorcommon "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/common"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 )
 
@@ -37,10 +38,10 @@ type antigravityToolPartUpdate struct {
 // Existing non-empty string IDs are preserved verbatim; returns true when doc
 // was modified.
 func EnsureAntigravityClaudeFunctionCallIDsDoc(modelName string, doc *ojson.Doc) bool {
-	return EnsureAntigravityClaudeFunctionCallIDsDocAt(modelName, doc, "request.")
+	return ensureAntigravityClaudeFunctionCallIDsDocAt(modelName, doc, "request.")
 }
 
-func EnsureAntigravityClaudeFunctionCallIDsDocAt(modelName string, doc *ojson.Doc, prefix string) bool {
+func ensureAntigravityClaudeFunctionCallIDsDocAt(modelName string, doc *ojson.Doc, prefix string) bool {
 	if doc == nil || !util.IsClaudeModel(modelName) {
 		return false
 	}
@@ -91,7 +92,7 @@ func EnsureAntigravityClaudeFunctionCallIDsDocAt(modelName string, doc *ojson.Do
 		return false
 	}
 
-	contentItems := NewRawArrayItems(contents.Get("#").Int())
+	contentItems := translatorcommon.NewRawArrayItems(contents.Get("#").Int())
 	writeFailed := false
 	contentIdx := 0
 	contents.ForEach(func(_, content ojson.Result) bool {
@@ -130,7 +131,7 @@ func EnsureAntigravityClaudeFunctionCallIDsDocAt(modelName string, doc *ojson.Do
 		}
 
 		contentDoc := ojson.NewDocString(content.Raw)
-		if errSetParts := contentDoc.SetRawBytes("parts", JoinRawArray(partItems)); errSetParts != nil {
+		if errSetParts := contentDoc.SetRawBytes("parts", translatorcommon.JoinRawArray(partItems)); errSetParts != nil {
 			writeFailed = true
 			return false
 		}
@@ -142,7 +143,7 @@ func EnsureAntigravityClaudeFunctionCallIDsDocAt(modelName string, doc *ojson.Do
 		return false
 	}
 
-	if errSetContents := doc.SetRawBytes(contentsPath, JoinRawArray(contentItems)); errSetContents != nil {
+	if errSetContents := doc.SetRawBytes(contentsPath, translatorcommon.JoinRawArray(contentItems)); errSetContents != nil {
 		return false
 	}
 	return true

@@ -1,9 +1,10 @@
 package auth
 
 import (
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"testing"
 	"time"
+
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 )
 
 func TestAntigravityLazyRefreshSchedule(t *testing.T) {
@@ -16,6 +17,13 @@ func TestAntigravityLazyRefreshSchedule(t *testing.T) {
 	a := &Auth{ID: "a", Provider: "antigravity", Metadata: map[string]any{"expired": now.Add(time.Minute).Format(time.RFC3339Nano)}}
 	if _, scheduled := m.nextRefreshCheckAt(now, a, time.Minute); scheduled || m.shouldRefresh(a, now) {
 		t.Fatal("lazy credential enrolled in background refresh")
+	}
+	rejected := a.Clone()
+	rejected.Metadata["refresh_token"] = "rejected-grant"
+	rejected.RejectedRefreshToken = "rejected-grant"
+	rejected.RequiresSignIn = true
+	if _, scheduled := m.nextRefreshCheckAt(now, rejected, time.Minute); scheduled || m.shouldRefresh(rejected, now) {
+		t.Fatal("lazy credential with a rejected grant enrolled in background refresh")
 	}
 	c := cfg.CloneForRuntime()
 	c.Antigravity.RefreshMode = "proactive"

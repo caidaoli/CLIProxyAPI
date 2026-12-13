@@ -215,7 +215,7 @@ Modified:
 合并保护:
 - 凭证删除/替换必须串行完成并同步 token store、watcher 与调度器状态；多 provider 清理按类型执行。
 - `Manager.RemoveIf` 保留四参数和 `(bool, error)` 契约；`matches` 可接收 nil，仅明确接受 nil 时才执行 `beforeRemove(nil)`，用于注册前的插件登录回滚。外部删除失败不得删除运行态记录。
-- 续期终态失败时保留仍有效的 access token；已拒绝 refresh grant 的过期快捷路径仍须执行 `delete-unauthorized-auth` 策略，删除前重验凭证代次、版本与 grant。
+- Antigravity 与 xAI OAuth 的续期失败处理跟随上游。其他使用 fork 续期策略的凭证在续期终态失败时保留仍有效的 access token；已拒绝 refresh grant 的过期快捷路径仍须执行 `delete-unauthorized-auth` 策略，删除前重验凭证代次、版本与 grant。
 - `save-cooldown-status` 关闭时不得残留运行态或持久化冷却；开启时文件/PG 后端均须在启动时恢复。
 
 ### 4. Progressive Auth Loading & Watcher
@@ -255,7 +255,7 @@ Fork-only:
 合并保护:
 - Git、PostgreSQL 和对象存储通过 `BootstrapConfig` 初始化配置。本地示例模板缺失时，`internal/store/config_mirror.go` 从 fork 获取模板，再按上游流程校验、处理管理密钥并持久化。
 - Provider 层不保留 fork 改动，合并时直接取上游：`internal/runtime/executor/`（含 Codex / Antigravity / Claude / xAI / Kimi / Devin / OpenAI-compat）、`internal/auth/`、`internal/translator/`、`internal/registry/models/`、`cmd/fetch_*_models`；`sdk/api/handlers` 不按工具类型过滤 provider。
-- 例外：`helps/utls_client.go`（第 7 节）及 `transport_decorator_test.go`；Antigravity 续期失败标记保留仍有效的 access token（第 3 节）；`helps/usage_helpers.go` 的 usage source 使用凭证文件名（第 1 节）；`translator/interactions/import_boundary_test.go` 的 v8 模块路径修正。
+- 例外：`helps/utls_client.go`（第 7 节）及 `transport_decorator_test.go`；`helps/usage_helpers.go` 的 usage source 使用凭证文件名（第 1 节）；`translator/interactions/import_boundary_test.go` 使用 v8 模块路径，允许 Antigravity Interactions 复用上游的 `antigravity/gemini` 包。
 - 上游 `api_tools_test.go` 的 `TestAPICallUsesXAITokenStorageWithoutRefresh`、`TestAPICallPrioritizesStorageAccessTokenOverMetadataIDToken` 在 fork 中删除：fork 管理端 api-call 经 executor 注入凭证，不支持仅存于 Storage 的 xAI token。合并时不要恢复。
 
 `internal/translator/` 仍是受保护路径。合并冲突必须按协议结构解析后验证，不得用字符串拼接或脆弱源码测试掩盖行为差异。

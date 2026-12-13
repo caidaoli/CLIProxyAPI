@@ -5408,7 +5408,7 @@ func TestAntigravityAICodeInitialCreditsAliasPrecedenceParityE2E(t *testing.T) {
 		}
 	})
 
-	t.Run("paid_credit_override_replaces_input_on_both_modes", func(t *testing.T) {
+	t.Run("paid_credit_override_preserves_non_paid_input_on_both_modes", func(t *testing.T) {
 		const model = "gemini-2.5-pro"
 		const payload = `{"enabledCreditTypes":[2],"request":{"aicode":{"experience":"antigravity"},"contents":[{"role":"user","parts":[{"text":"hi"}]}]}}`
 		rules := config.PayloadConfig{Override: []config.PayloadRule{{
@@ -5418,12 +5418,12 @@ func TestAntigravityAICodeInitialCreditsAliasPrecedenceParityE2E(t *testing.T) {
 		v1AlphaBody, _ := executeForMode(t, config.AntigravityAICodeEndpointModeV1Alpha, "paid-override", model, payload, false, rules)
 		_, v1InternalBody := executeForMode(t, config.AntigravityAICodeEndpointModeV1Internal, "paid-override", model, payload, false, rules)
 		alphaCredits := ojson.GetBytesNoCopy(v1AlphaBody, "aicode.enabledCredits")
-		if credits := alphaCredits.Array(); !alphaCredits.IsArray() || len(credits) != 1 || credits[0].String() != "GOOGLE_ONE_AI" {
-			t.Errorf("v1alpha aicode.enabledCredits = %s, want [\"GOOGLE_ONE_AI\"] (body=%s)", alphaCredits.Raw, v1AlphaBody)
+		if credits := alphaCredits.Array(); len(credits) != 2 || credits[0].Int() != 2 || credits[1].String() != "GOOGLE_ONE_AI" {
+			t.Errorf("v1alpha aicode.enabledCredits = %s, want [2,\"GOOGLE_ONE_AI\"] (body=%s)", alphaCredits.Raw, v1AlphaBody)
 		}
 		internalCredits := ojson.GetBytesNoCopy(v1InternalBody, "enabledCreditTypes")
-		if credits := internalCredits.Array(); !internalCredits.IsArray() || len(credits) != 1 || credits[0].String() != "GOOGLE_ONE_AI" {
-			t.Errorf("v1internal enabledCreditTypes = %s, want [\"GOOGLE_ONE_AI\"] (body=%s)", internalCredits.Raw, v1InternalBody)
+		if credits := internalCredits.Array(); len(credits) != 2 || credits[0].Int() != 2 || credits[1].String() != "GOOGLE_ONE_AI" {
+			t.Errorf("v1internal enabledCreditTypes = %s, want [2,\"GOOGLE_ONE_AI\"] (body=%s)", internalCredits.Raw, v1InternalBody)
 		}
 	})
 }

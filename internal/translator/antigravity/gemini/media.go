@@ -1,4 +1,4 @@
-package common
+package gemini
 
 import (
 	"io"
@@ -8,6 +8,7 @@ import (
 
 	"github.com/MoeForge/moego/base64"
 	"github.com/MoeForge/moego/ojson"
+	translatorcommon "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/common"
 )
 
 // ValidateAntigravityMediaMIMEType rejects absent, malformed or generic binary MIME types.
@@ -15,10 +16,10 @@ func ValidateAntigravityMediaMIMEType(value string) error {
 	mediaType, _, errParse := mime.ParseMediaType(value)
 	kind, subtype, ok := strings.Cut(mediaType, "/")
 	if errParse != nil || !ok || kind == "*" || subtype == "*" {
-		return &UnsupportedPartError{Type: "attachment requires a valid MIME type"}
+		return &translatorcommon.UnsupportedPartError{Type: "attachment requires a valid MIME type"}
 	}
 	if mediaType == "application/octet-stream" || mediaType == "binary/octet-stream" {
-		return &UnsupportedPartError{Type: "attachment with an octet-stream MIME type"}
+		return &translatorcommon.UnsupportedPartError{Type: "attachment with an octet-stream MIME type"}
 	}
 	return nil
 }
@@ -82,29 +83,6 @@ func antigravityMediaMIMEType(media ojson.Result) string {
 	return media.Get("mime_type").String()
 }
 
-// NormalizeAntigravityInlineDataPart converts a valid inline attachment to camel case.
-func NormalizeAntigravityInlineDataPart(part ojson.Result) ([]byte, bool) {
-	if !part.IsObject() {
-		return nil, false
-	}
-	inline := part.Get("inlineData")
-	if !inline.IsObject() {
-		inline = part.Get("inline_data")
-	}
-	if !inline.IsObject() {
-		return nil, false
-	}
-	data := inline.Get("data").String()
-	if data == "" {
-		return nil, false
-	}
-	mimeType := antigravityMediaMIMEType(inline)
-	if ValidateAntigravityMediaMIMEType(mimeType) != nil {
-		return nil, false
-	}
-	return AntigravityInlineDataPart(mimeType, data), true
-}
-
 // AntigravityInlineDataPart constructs an attachment without re-parsing its body.
 // MIME validation is separate so callers can distinguish invalid attachments
 // from content their source protocol cannot represent as inline data.
@@ -124,7 +102,7 @@ func NormalizeAntigravityOpenAIFileData(filename, fileData string) (mimeType, da
 	if hasDataURLPrefix(fileData) {
 		return NormalizeAntigravityOpenAIDataURL(fileData)
 	}
-	if mimeType, data, ok = NormalizeOpenAIFileData(filename, "", fileData); ok {
+	if mimeType, data, ok = translatorcommon.NormalizeOpenAIFileData(filename, "", fileData); ok {
 		return mimeType, data, true
 	}
 	return "", fileData, fileData != ""
@@ -140,7 +118,7 @@ func NormalizeAntigravityOpenAIDataURL(value string) (mimeType, data string, ok 
 	if !hasDataURLPrefix(value) {
 		return "", "", false
 	}
-	if mimeType, data, ok = NormalizeOpenAIFileData("", "", value); ok {
+	if mimeType, data, ok = translatorcommon.NormalizeOpenAIFileData("", "", value); ok {
 		return mimeType, data, true
 	}
 	metadata, payload, found := strings.Cut(value[5:], ",")

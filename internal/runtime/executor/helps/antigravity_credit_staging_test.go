@@ -209,14 +209,14 @@ func TestAICodeNonPaidCreditsPayloadBarrier(t *testing.T) {
 			want:  `[2,"GOOGLE_ONE_AI"]`,
 		},
 		{
-			name:  "override_enabledCreditTypes_paid_replaces_mirrored_non_paid_credits",
+			name:  "override_enabledCreditTypes_paid_merges_mirrored_non_paid_credits",
 			input: `{"model":"gemini-2.5-pro","enabledCreditTypes":[2],"request":{"aicode":{"experience":"antigravity"},"contents":[{"role":"user","parts":[{"text":"hi"}]}]}}`,
-			want:  `["GOOGLE_ONE_AI"]`,
+			want:  `[2,"GOOGLE_ONE_AI"]`,
 		},
 		{
-			name:  "override_enabledCreditTypes_paid_preserves_only_native_non_paid_aicode_credits",
+			name:  "override_enabledCreditTypes_paid_merges_native_and_mirrored_non_paid_credits",
 			input: `{"model":"gemini-2.5-pro","enabledCreditTypes":[2],"request":{"aicode":{"experience":"antigravity","enabledCredits":[3]},"contents":[{"role":"user","parts":[{"text":"hi"}]}]}}`,
-			want:  `[3,"GOOGLE_ONE_AI"]`,
+			want:  `[2,3,"GOOGLE_ONE_AI"]`,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

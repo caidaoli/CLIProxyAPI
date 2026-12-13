@@ -34,7 +34,7 @@ func (*antigravityRejectedGrantExecutor) Refresh(context.Context, *Auth) (*Auth,
 	return nil, antigravity.TerminalOAuthGrantError("invalid_rapt")
 }
 
-func TestManagerExecute_AntigravityCreditsUsesUnexpiredAccessTokenAfterGrantRejection(t *testing.T) {
+func TestManagerExecute_AntigravitySkipsCreditsAfterGrantRejection(t *testing.T) {
 	const model = "claude-sonnet-4-6"
 	ctx := t.Context()
 	manager, exec, authIDs := setupIssue7658CreditsManager(t, "ag-credits-rejected-grant", model, 1, nil, 1, func(_ int, auth *Auth) {
@@ -52,10 +52,8 @@ func TestManagerExecute_AntigravityCreditsUsesUnexpiredAccessTokenAfterGrantReje
 				Message:    `{"error":{"code":503,"status":"UNAVAILABLE","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"MODEL_CAPACITY_EXHAUSTED"}]}}`,
 			}
 		}
-		if auth.ID != authID || !auth.RequiresSignIn || !auth.HasValidAccessToken(time.Now()) {
-			t.Fatalf("credits fallback received auth %q; want %q with rejected grant and usable access", auth.ID, authID)
-		}
-		return cliproxyexecutor.Response{Payload: []byte("credits-ok")}, nil
+		t.Errorf("credits fallback used credential %q requiring sign-in", auth.ID)
+		return cliproxyexecutor.Response{}, errors.New("unexpected credits fallback")
 	}
 	manager.RegisterExecutor(&antigravityRejectedGrantExecutor{issue7658CreditsExecutor: exec})
 	if _, errRefresh := manager.ForceRefreshAuth(ctx, authID); errRefresh == nil {
@@ -65,13 +63,13 @@ func TestManagerExecute_AntigravityCreditsUsesUnexpiredAccessTokenAfterGrantReje
 	if !ok {
 		t.Fatal("auth disappeared after grant rejection")
 	}
-	if !auth.RequiresSignIn || auth.Unavailable {
+	if !auth.RequiresSignIn || auth.Unavailable || !auth.HasValidAccessToken(time.Now()) {
 		t.Fatalf("auth after grant rejection has requires_sign_in=%t, unavailable=%t, want true, false", auth.RequiresSignIn, auth.Unavailable)
 	}
 
-	resp, errExecute := manager.Execute(ctx, []string{"antigravity"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{})
-	if errExecute != nil || string(resp.Payload) != "credits-ok" {
-		t.Fatalf("Execute() = %q, %v, want credits response", resp.Payload, errExecute)
+	_, errExecute := manager.Execute(ctx, []string{"antigravity"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{})
+	if statusCodeFromError(errExecute) != http.StatusServiceUnavailable {
+		t.Fatalf("Execute() error = %v, want original 503", errExecute)
 	}
 }
 

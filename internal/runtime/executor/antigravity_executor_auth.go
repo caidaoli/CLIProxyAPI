@@ -21,11 +21,11 @@ import (
 	"github.com/MoeForge/moego/json"
 	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/antigravity"
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/home"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
+
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/httptransport"
@@ -449,11 +449,7 @@ func (e *AntigravityExecutor) ensureAICodeAccessTokenWithRejectedAndFlags(ctx co
 	// exact verified binding.
 	refreshToken := strings.TrimSpace(metaStringValue(auth.Metadata, "refresh_token"))
 	if refreshToken != "" && auth.RequiresSignIn && auth.RejectedRefreshToken == refreshToken {
-		errGrant := statusErr{code: http.StatusUnauthorized, msg: "antigravity: OAuth sign-in required", terminalUnauthorized: true}
-		if auth.HasValidAccessToken(antigravityNow()) {
-			return "", antigravityAccessTokenRenewalError{errGrant}
-		}
-		return "", errGrant
+		return "", statusErr{code: http.StatusUnauthorized, msg: "antigravity: OAuth sign-in required", terminalUnauthorized: true}
 	}
 	var homeFetcher func(ctx context.Context, authIndex, grantScope, observedAccessTokenSHA256, rejectedAICodeTokenSHA256 string) (string, int, error)
 	var authIndex, grantScope, observedAccessTokenSHA256 string
@@ -839,22 +835,17 @@ func (e *AntigravityExecutor) ShouldPrepareHomePluginRequestAuth(auth *cliproxya
 	return e.ShouldPrepareRequestAuth(auth) || (e.cfg != nil && e.cfg.Home.Enabled && antigravityNeedsAccessTokenRefresh(auth, e.cfg))
 }
 
-type antigravityAccessTokenRenewalError struct{ error }
-
-func (e antigravityAccessTokenRenewalError) Unwrap() error                 { return e.error }
-func (antigravityAccessTokenRenewalError) IsAccessTokenRenewalError() bool { return true }
-
-func antigravityTokenRefreshWindow(cfg *config.Config) time.Duration {
+func antigravityTokenRefreshWindow(cfgs ...*config.Config) time.Duration {
 	window := antigravityRequestTokenSafetyWindow
-	if cfg != nil {
-		if d, errParse := time.ParseDuration(cfg.Antigravity.RefreshLead); errParse == nil && d > 0 {
+	if len(cfgs) > 0 && cfgs[0] != nil {
+		if d, errParse := time.ParseDuration(cfgs[0].Antigravity.RefreshLead); errParse == nil && d > 0 {
 			window = d
 		}
 	}
 	return window
 }
 
-func antigravityNeedsAccessTokenRefresh(auth *cliproxyauth.Auth, cfg *config.Config) bool {
+func antigravityNeedsAccessTokenRefresh(auth *cliproxyauth.Auth, cfgs ...*config.Config) bool {
 	if auth == nil {
 		return false
 	}
@@ -863,7 +854,7 @@ func antigravityNeedsAccessTokenRefresh(auth *cliproxyauth.Auth, cfg *config.Con
 		return true
 	}
 	expiry, _ := auth.ExpirationTime()
-	return !expiry.After(antigravityNow().Add(antigravityTokenRefreshWindow(cfg)))
+	return !expiry.After(antigravityNow().Add(antigravityTokenRefreshWindow(cfgs...)))
 }
 
 // detachedAntigravityCredentialContext preserves non-cancellation context
@@ -889,9 +880,6 @@ func (e *AntigravityExecutor) PrepareRequestAuth(ctx context.Context, auth *clip
 	updated := auth.Clone()
 	token, refreshedAuth, refreshedLocal, errToken := e.ensureAccessTokenWithOptions(ctx, updated, false)
 	if errToken != nil {
-		if clienterror.HTTPStatusFromError(errToken) == http.StatusUnauthorized && auth.HasValidAccessToken(antigravityNow()) {
-			return nil, antigravityAccessTokenRenewalError{errToken}
-		}
 		return nil, errToken
 	}
 	if refreshedAuth != nil {

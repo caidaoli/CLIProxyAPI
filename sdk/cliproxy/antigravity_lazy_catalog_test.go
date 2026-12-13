@@ -28,7 +28,7 @@ func TestAntigravityLazyCatalogOnFirstRequest(t *testing.T) {
 		wantRefresh int32
 	}{
 		{name: "refresh_expired_token", expiresIn: -time.Hour, wantRefresh: 1},
-		{name: "use_valid_token_after_grant_rejection", expiresIn: time.Hour, rejected: true},
+		{name: "skip_sign_in_required_with_valid_token", expiresIn: time.Hour, rejected: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			testAntigravityLazyCatalogOnFirstRequest(t, tc.expiresIn, tc.rejected, tc.wantRefresh)
@@ -84,6 +84,12 @@ func testAntigravityLazyCatalogOnFirstRequest(t *testing.T, expiresIn time.Durat
 
 	mgr.EnsureLazyAntigravityCatalog(t.Context(), model)
 	s.WaitAntigravityProbes()
+	if rejected {
+		if refreshes.Load() != 0 || probes.Load() != 0 || GlobalModelRegistry().ClientSupportsModel(a.ID, model) {
+			t.Fatal("credential requiring sign-in participated in model discovery")
+		}
+		return
+	}
 	if refreshes.Load() != wantRefresh || probes.Load() != 1 || !GlobalModelRegistry().ClientSupportsModel(a.ID, model) {
 		t.Fatalf("first demand: refreshes=%d probes=%d models=%v", refreshes.Load(), probes.Load(), GlobalModelRegistry().GetModelsForClient(a.ID))
 	}

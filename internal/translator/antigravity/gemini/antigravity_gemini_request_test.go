@@ -9,7 +9,6 @@ import (
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/signature"
-	translatorcommon "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/common"
 	"google.golang.org/protobuf/encoding/protowire"
 )
 
@@ -769,12 +768,6 @@ func TestConvertGeminiRequestToAntigravityMapsSnakeCaseFunctionReferences(t *tes
 	}
 }
 
-func sanitizeClaudeSignaturesForTest(modelName string, input []byte) []byte {
-	doc := ojson.NewDoc(input)
-	translatorcommon.SanitizeAntigravityClaudeGeminiRequestSignaturesDoc(modelName, doc)
-	return doc.Bytes()
-}
-
 func TestSanitizeAntigravityClaudeGeminiRequestSignatures_PreservesNumberPrecision(t *testing.T) {
 	inputJSON := []byte(`{
 		"project": "",
@@ -804,7 +797,7 @@ func TestSanitizeAntigravityClaudeGeminiRequestSignatures_PreservesNumberPrecisi
 		}
 	}`)
 
-	output := sanitizeClaudeSignaturesForTest("claude-sonnet-4-6", inputJSON)
+	output := SanitizeAntigravityClaudeGeminiRequestSignatures("claude-sonnet-4-6", inputJSON)
 	outputStr := string(output)
 
 	bigVal := ojson.Get(outputStr, "request.contents.0.parts.0.functionCall.args.big").Raw
@@ -840,7 +833,7 @@ func TestSanitizeAntigravityClaudeGeminiRequestSignatures_StripsFunctionCallSign
 		}
 	}`)
 
-	output := sanitizeClaudeSignaturesForTest("claude-sonnet-4-6", inputJSON)
+	output := SanitizeAntigravityClaudeGeminiRequestSignatures("claude-sonnet-4-6", inputJSON)
 	outputStr := string(output)
 
 	sig := ojson.Get(outputStr, "request.contents.0.parts.0.thoughtSignature")
@@ -878,7 +871,7 @@ func TestSanitizeAntigravityClaudeGeminiRequestSignatures_StrictTypeChecks(t *te
 		}
 	}`)
 
-	output := sanitizeClaudeSignaturesForTest("claude-sonnet-4-6", inputJSON)
+	output := SanitizeAntigravityClaudeGeminiRequestSignatures("claude-sonnet-4-6", inputJSON)
 	outputStr := string(output)
 
 	parts := ojson.Get(outputStr, "request.contents.0.parts").Array()
@@ -948,7 +941,7 @@ func TestSanitizeAntigravityClaudeGeminiRequestSignatures_StripsDuplicateSignatu
 		}
 	}`)
 
-	output := sanitizeClaudeSignaturesForTest("claude-sonnet-4-6", inputJSON)
+	output := SanitizeAntigravityClaudeGeminiRequestSignatures("claude-sonnet-4-6", inputJSON)
 	outputStr := string(output)
 
 	for i := 0; i < 8; i++ {
@@ -987,7 +980,7 @@ func TestSanitizeAntigravityClaudeGeminiRequestSignatures_StringValueNotTreatedA
 		}
 	}`)
 
-	output := sanitizeClaudeSignaturesForTest("claude-sonnet-4-6", inputJSON)
+	output := SanitizeAntigravityClaudeGeminiRequestSignatures("claude-sonnet-4-6", inputJSON)
 	// Output should preserve the exact input string because no signature keys exist
 	if string(output) != string(inputJSON) {
 		t.Fatalf("expected unchanged output for non-key values, got %s", string(output))
@@ -1015,7 +1008,7 @@ func TestSanitizeAntigravityClaudeGeminiRequestSignatures_LargeNumberDoesNotHalt
 		}
 	}`)
 
-	output := sanitizeClaudeSignaturesForTest("claude-sonnet-4-6", inputJSON)
+	output := SanitizeAntigravityClaudeGeminiRequestSignatures("claude-sonnet-4-6", inputJSON)
 	outputStr := string(output)
 
 	fcSig := ojson.Get(outputStr, "request.contents.0.parts.0.functionCall.thoughtSignature")
@@ -1806,7 +1799,7 @@ func TestSanitizeAntigravityClaudeGeminiRequestSignatures_CanonicalizesUnchanged
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			inputJSON := []byte(`{"project":"","model":"claude-opus-4-6-thinking","request":{"contents":[{"role":"model","parts":[` + tc.partJSON + `]}]}}`)
-			output := sanitizeClaudeSignaturesForTest("claude-opus-4-6-thinking", inputJSON)
+			output := SanitizeAntigravityClaudeGeminiRequestSignatures("claude-opus-4-6-thinking", inputJSON)
 			part := ojson.GetBytesNoCopy(output, "request.contents.0.parts.0")
 
 			if got := part.Get("thoughtSignature").String(); got != canonicalSig {
@@ -1831,7 +1824,7 @@ func TestSanitizeAntigravityClaudeGeminiRequestSignatures_PrunesEmptyExtraConten
 
 	t.Run("thinking_part_prunes_empty_extra_content_shell", func(t *testing.T) {
 		inputJSON := []byte(`{"project":"","model":"claude-opus-4-6-thinking","request":{"contents":[{"role":"model","parts":[{"text":"reasoning","thought":true,"extra_content":{"google":{"thought_signature":"` + canonicalSig + `"}}}]}]}}`)
-		output := sanitizeClaudeSignaturesForTest("claude-opus-4-6-thinking", inputJSON)
+		output := SanitizeAntigravityClaudeGeminiRequestSignatures("claude-opus-4-6-thinking", inputJSON)
 		part := ojson.GetBytesNoCopy(output, "request.contents.0.parts.0")
 
 		if got := part.Get("thoughtSignature").String(); got != canonicalSig {
@@ -1844,7 +1837,7 @@ func TestSanitizeAntigravityClaudeGeminiRequestSignatures_PrunesEmptyExtraConten
 
 	t.Run("dropped_signature_prunes_empty_extra_content_across_part_kinds", func(t *testing.T) {
 		inputJSON := []byte(`{"project":"","model":"claude-opus-4-6-thinking","request":{"contents":[{"role":"user","parts":[{"text":"hi","extra_content":{"google":{"thought_signature":"` + canonicalSig + `"}}}]},{"role":"model","parts":[{"text":"answer","extra_content":{"google":{"thought_signature":"` + canonicalSig + `"}}}]},{"role":"user","parts":[{"functionResponse":{"name":"lookup","response":{"result":"ok"}},"extra_content":{"google":{"thought_signature":"` + canonicalSig + `"}}}]}]}}`)
-		output := sanitizeClaudeSignaturesForTest("claude-opus-4-6-thinking", inputJSON)
+		output := SanitizeAntigravityClaudeGeminiRequestSignatures("claude-opus-4-6-thinking", inputJSON)
 		for contentIdx := 0; contentIdx < 3; contentIdx++ {
 			part := ojson.GetBytesNoCopy(output, fmt.Sprintf("request.contents.%d.parts.0", contentIdx))
 			if part.Get("extra_content").Exists() {
@@ -1855,7 +1848,7 @@ func TestSanitizeAntigravityClaudeGeminiRequestSignatures_PrunesEmptyExtraConten
 
 	t.Run("preserves_non_empty_sibling_fields", func(t *testing.T) {
 		inputJSON := []byte(`{"project":"","model":"claude-opus-4-6-thinking","request":{"contents":[{"role":"model","parts":[{"text":"r1","thought":true,"extra_content":{"google":{"thought_signature":"` + canonicalSig + `","other":"keep"}}},{"text":"r2","thought":true,"extra_content":{"google":{"thought_signature":"` + canonicalSig + `"},"sibling":"keep"}}]}]}}`)
-		output := sanitizeClaudeSignaturesForTest("claude-opus-4-6-thinking", inputJSON)
+		output := SanitizeAntigravityClaudeGeminiRequestSignatures("claude-opus-4-6-thinking", inputJSON)
 
 		p0 := ojson.GetBytesNoCopy(output, "request.contents.0.parts.0")
 		if p0.Get("extra_content.google.thought_signature").Exists() {
@@ -1884,7 +1877,7 @@ func TestSanitizeAntigravityClaudeGeminiRequestSignatures_CamelCaseExtraContentT
 
 	t.Run("strips_from_function_call_and_prunes_empty_shell", func(t *testing.T) {
 		inputJSON := []byte(`{"project":"","model":"claude-opus-5-5-high","request":{"contents":[{"role":"user","parts":[{"text":"hi"}]},{"role":"model","parts":[{"functionCall":{"name":"fn","args":{}},"extra_content":{"google":{"thoughtSignature":"sig-fc"}}}]}]}}`)
-		output := sanitizeClaudeSignaturesForTest("claude-opus-5-5-high", inputJSON)
+		output := SanitizeAntigravityClaudeGeminiRequestSignatures("claude-opus-5-5-high", inputJSON)
 		part := ojson.GetBytesNoCopy(output, "request.contents.1.parts.0")
 
 		if part.Get("extra_content").Exists() {
@@ -1897,7 +1890,7 @@ func TestSanitizeAntigravityClaudeGeminiRequestSignatures_CamelCaseExtraContentT
 
 	t.Run("preserves_non_empty_sibling_fields_on_strip", func(t *testing.T) {
 		inputJSON := []byte(`{"project":"","model":"claude-opus-5-5-high","request":{"contents":[{"role":"model","parts":[{"functionCall":{"name":"fn1","args":{}},"extra_content":{"google":{"thoughtSignature":"sig-fc","other":"keep"}}},{"text":"answer","extra_content":{"google":{"thoughtSignature":"sig-text"},"sibling":"keep"}}]}]}}`)
-		output := sanitizeClaudeSignaturesForTest("claude-opus-5-5-high", inputJSON)
+		output := SanitizeAntigravityClaudeGeminiRequestSignatures("claude-opus-5-5-high", inputJSON)
 
 		p0 := ojson.GetBytesNoCopy(output, "request.contents.0.parts.0")
 		if p0.Get("extra_content.google.thoughtSignature").Exists() {
@@ -1918,7 +1911,7 @@ func TestSanitizeAntigravityClaudeGeminiRequestSignatures_CamelCaseExtraContentT
 
 	t.Run("canonicalizes_thought_part_and_prunes_empty_shell", func(t *testing.T) {
 		inputJSON := []byte(`{"project":"","model":"claude-opus-5-5-high","request":{"contents":[{"role":"model","parts":[{"text":"reasoning","thought":true,"extra_content":{"google":{"thoughtSignature":"` + canonicalSig + `"}}}]}]}}`)
-		output := sanitizeClaudeSignaturesForTest("claude-opus-5-5-high", inputJSON)
+		output := SanitizeAntigravityClaudeGeminiRequestSignatures("claude-opus-5-5-high", inputJSON)
 		part := ojson.GetBytesNoCopy(output, "request.contents.0.parts.0")
 
 		if got := part.Get("thoughtSignature").String(); got != canonicalSig {
@@ -1931,7 +1924,7 @@ func TestSanitizeAntigravityClaudeGeminiRequestSignatures_CamelCaseExtraContentT
 
 	t.Run("dual_alias_empty_camel_preserves_valid_snake_thought_part", func(t *testing.T) {
 		inputJSON := []byte(`{"project":"","model":"claude-opus-5-5-high","request":{"contents":[{"role":"model","parts":[{"text":"reasoning","thought":true,"extra_content":{"google":{"thoughtSignature":"","thought_signature":"` + canonicalSig + `"}}}]}]}}`)
-		output := sanitizeClaudeSignaturesForTest("claude-opus-5-5-high", inputJSON)
+		output := SanitizeAntigravityClaudeGeminiRequestSignatures("claude-opus-5-5-high", inputJSON)
 		part := ojson.GetBytesNoCopy(output, "request.contents.0.parts.0")
 
 		if got := part.Get("text").String(); got != "reasoning" {
@@ -1947,7 +1940,7 @@ func TestSanitizeAntigravityClaudeGeminiRequestSignatures_CamelCaseExtraContentT
 
 	t.Run("dual_alias_empty_snake_falls_back_to_valid_camel_thought_part", func(t *testing.T) {
 		inputJSON := []byte(`{"project":"","model":"claude-opus-5-5-high","request":{"contents":[{"role":"model","parts":[{"text":"reasoning","thought":true,"extra_content":{"google":{"thought_signature":"","thoughtSignature":"` + canonicalSig + `"}}}]}]}}`)
-		output := sanitizeClaudeSignaturesForTest("claude-opus-5-5-high", inputJSON)
+		output := SanitizeAntigravityClaudeGeminiRequestSignatures("claude-opus-5-5-high", inputJSON)
 		part := ojson.GetBytesNoCopy(output, "request.contents.0.parts.0")
 
 		if got := part.Get("text").String(); got != "reasoning" {
@@ -1963,7 +1956,7 @@ func TestSanitizeAntigravityClaudeGeminiRequestSignatures_CamelCaseExtraContentT
 
 	t.Run("dual_alias_prefers_non_empty_snake_over_camel", func(t *testing.T) {
 		inputJSON := []byte(`{"project":"","model":"claude-opus-5-5-high","request":{"contents":[{"role":"model","parts":[{"text":"reasoning","thought":true,"extra_content":{"google":{"thoughtSignature":"invalid-camel","thought_signature":"` + canonicalSig + `"}}}]}]}}`)
-		output := sanitizeClaudeSignaturesForTest("claude-opus-5-5-high", inputJSON)
+		output := SanitizeAntigravityClaudeGeminiRequestSignatures("claude-opus-5-5-high", inputJSON)
 		part := ojson.GetBytesNoCopy(output, "request.contents.0.parts.0")
 
 		if got := part.Get("text").String(); got != "reasoning" {
@@ -2031,7 +2024,7 @@ func TestSanitizeAntigravityClaudeGeminiRequestSignatures_IgnoresNestedToolArgsA
 		}
 	}`)
 
-	output := sanitizeClaudeSignaturesForTest("claude-sonnet-4-6", inputJSON)
+	output := SanitizeAntigravityClaudeGeminiRequestSignatures("claude-sonnet-4-6", inputJSON)
 	if string(output) != string(inputJSON) {
 		t.Fatalf("expected payload with signature-like keys inside tool args/response to remain unchanged, got: %s", string(output))
 	}
@@ -2063,7 +2056,7 @@ func TestSanitizeAntigravityClaudeGeminiRequestSignatures_StripsSnakeCaseFunctio
 		}
 	}`)
 
-	output := sanitizeClaudeSignaturesForTest("claude-sonnet-4-6", inputJSON)
+	output := SanitizeAntigravityClaudeGeminiRequestSignatures("claude-sonnet-4-6", inputJSON)
 	for i := 0; i < 3; i++ {
 		part := ojson.GetBytesNoCopy(output, fmt.Sprintf("request.contents.0.parts.%d", i))
 		if part.Get("function_call.thoughtSignature").Exists() || part.Get("function_call.thought_signature").Exists() {
@@ -2436,7 +2429,7 @@ func TestNormalizeAntigravitySystemInstruction_NullAndNonObject(t *testing.T) {
 	t.Run("non-object systemInstruction is not mutated into role user", func(t *testing.T) {
 		for _, rawVal := range []string{`123`, `true`, `[]`, `"be brief"`} {
 			doc := ojson.NewDocString(`{"request":{"systemInstruction":` + rawVal + `,"contents":[{"role":"user","parts":[{"text":"hello"}]}]}}`)
-			translatorcommon.NormalizeAntigravityRequestDoc(doc)
+			NormalizeAntigravityRequestDoc(doc)
 			sys := doc.Get("request.systemInstruction")
 			if sys.IsObject() {
 				t.Fatalf("non-object systemInstruction (%s) mutated into object: %s", rawVal, sys.Raw)
@@ -2449,7 +2442,7 @@ func TestNormalizeAntigravitySystemInstruction_NullAndNonObject(t *testing.T) {
 
 	t.Run("direct NormalizeAntigravityRequestDoc removes null systemInstruction", func(t *testing.T) {
 		doc := ojson.NewDocString(`{"request":{"systemInstruction":null,"contents":[{"role":"user","parts":[{"text":"hello"}]}]}}`)
-		translatorcommon.NormalizeAntigravityRequestDoc(doc)
+		NormalizeAntigravityRequestDoc(doc)
 		if sys := doc.Get("request.systemInstruction"); sys.Exists() {
 			t.Fatalf("expected null request.systemInstruction to be removed, got: %s", sys.Raw)
 		}
@@ -2509,6 +2502,62 @@ func TestConvertGeminiRequestToAntigravity_AnthropicAliasesSanitizeUnsignedThoug
 		parts := ojson.GetBytesNoCopy(out, "request.contents.1.parts").Array()
 		if len(parts) != 3 || !parts[0].Get("thought").Bool() {
 			t.Fatalf("expected provider:opus-4-6 to follow non-Claude Gemini branch matching executor, got: %s", string(out))
+		}
+	})
+}
+
+func TestNormalizeAntigravityInlineDataPart_RequiresObject(t *testing.T) {
+	t.Run("null_inlineData_falls_back_to_inline_data", func(t *testing.T) {
+		part := ojson.Parse(`{"inlineData":null,"inline_data":{"mime_type":"image/png","data":"QUJD"}}`)
+		got, ok := normalizeAntigravityInlineDataPart(part)
+		if !ok {
+			t.Fatalf("normalizeAntigravityInlineDataPart() ok = false, want true")
+		}
+		if mimeType := ojson.GetBytesNoCopy(got, "inlineData.mimeType").String(); mimeType != "image/png" {
+			t.Errorf("inlineData.mimeType = %q, want image/png; got=%s", mimeType, got)
+		}
+		if data := ojson.GetBytesNoCopy(got, "inlineData.data").String(); data != "QUJD" {
+			t.Errorf("inlineData.data = %q, want QUJD; got=%s", data, got)
+		}
+	})
+
+	t.Run("non_object_inlineData_falls_back_to_inline_data", func(t *testing.T) {
+		for _, rawVal := range []string{`false`, `"bad"`, `123`, `[]`} {
+			part := ojson.Parse(`{"inlineData":` + rawVal + `,"inline_data":{"mime_type":"image/jpeg","data":"WFlZ"}}`)
+			got, ok := normalizeAntigravityInlineDataPart(part)
+			if !ok {
+				t.Fatalf("inlineData=%s: normalizeAntigravityInlineDataPart() ok = false, want true", rawVal)
+			}
+			if data := ojson.GetBytesNoCopy(got, "inlineData.data").String(); data != "WFlZ" {
+				t.Errorf("inlineData=%s: inlineData.data = %q, want WFlZ; got=%s", rawVal, data, got)
+			}
+		}
+	})
+
+	t.Run("null_or_non_object_inline_data_and_part_return_false", func(t *testing.T) {
+		cases := []string{
+			`{"inline_data":null}`,
+			`{"inline_data":"QUJD"}`,
+			`{"inlineData":null,"inline_data":null}`,
+			`null`,
+			`"text"`,
+			`[]`,
+		}
+		for _, raw := range cases {
+			if got, ok := normalizeAntigravityInlineDataPart(ojson.Parse(raw)); ok {
+				t.Errorf("input %s: ok = true (got=%s), want false", raw, got)
+			}
+		}
+	})
+
+	t.Run("camelCase_object_takes_precedence", func(t *testing.T) {
+		part := ojson.Parse(`{"inlineData":{"mimeType":"image/png","data":"CAMEL"},"inline_data":{"mime_type":"image/jpeg","data":"SNAKE"}}`)
+		got, ok := normalizeAntigravityInlineDataPart(part)
+		if !ok {
+			t.Fatalf("normalizeAntigravityInlineDataPart() ok = false, want true")
+		}
+		if data := ojson.GetBytesNoCopy(got, "inlineData.data").String(); data != "CAMEL" {
+			t.Errorf("inlineData.data = %q, want CAMEL; got=%s", data, got)
 		}
 	})
 }
@@ -2703,7 +2752,7 @@ func TestSanitizeAntigravityClaudeGeminiRequestSignatures_MergesAdjacentUserTurn
 			}
 		}`)
 
-		output := sanitizeClaudeSignaturesForTest("claude-sonnet-4-6", inputJSON)
+		output := SanitizeAntigravityClaudeGeminiRequestSignatures("claude-sonnet-4-6", inputJSON)
 		contents := ojson.GetBytesNoCopy(output, "request.contents").Array()
 		if len(contents) != 1 {
 			t.Fatalf("contents len = %d, want 1 merged user turn; output=%s", len(contents), output)
@@ -2730,7 +2779,7 @@ func TestSanitizeAntigravityClaudeGeminiRequestSignatures_MergesAdjacentUserTurn
 			}
 		}`)
 
-		output := sanitizeClaudeSignaturesForTest("claude-opus-4-6-thinking", inputJSON)
+		output := SanitizeAntigravityClaudeGeminiRequestSignatures("claude-opus-4-6-thinking", inputJSON)
 		contents := ojson.GetBytesNoCopy(output, "request.contents").Array()
 		if len(contents) != 1 {
 			t.Fatalf("contents len = %d, want 1 merged user turn; output=%s", len(contents), output)
@@ -2758,7 +2807,7 @@ func TestSanitizeAntigravityClaudeGeminiRequestSignatures_MergesAdjacentUserTurn
 			}
 		}`)
 
-		output := sanitizeClaudeSignaturesForTest("claude-sonnet-4-6", inputJSON)
+		output := SanitizeAntigravityClaudeGeminiRequestSignatures("claude-sonnet-4-6", inputJSON)
 		contents := ojson.GetBytesNoCopy(output, "request.contents").Array()
 		if len(contents) != 3 {
 			t.Fatalf("contents len = %d, want 3 ([merged user, model, user]); output=%s", len(contents), output)
@@ -2800,7 +2849,7 @@ func TestSanitizeAntigravityClaudeGeminiRequestSignatures_MergesAdjacentUserTurn
 			}
 		}`)
 
-		output := sanitizeClaudeSignaturesForTest("claude-opus-4-6-thinking", inputJSON)
+		output := SanitizeAntigravityClaudeGeminiRequestSignatures("claude-opus-4-6-thinking", inputJSON)
 		contents := ojson.GetBytesNoCopy(output, "request.contents").Array()
 		if len(contents) != 3 {
 			t.Fatalf("contents len = %d, want 3 ([run1, model, run2]); output=%s", len(contents), output)
@@ -2854,7 +2903,7 @@ func TestSanitizeAntigravityClaudeGeminiRequestSignatures_MergesAdjacentUserTurn
 			}
 		}`)
 
-		output := sanitizeClaudeSignaturesForTest("claude-sonnet-4-6", inputJSON)
+		output := SanitizeAntigravityClaudeGeminiRequestSignatures("claude-sonnet-4-6", inputJSON)
 		contents := ojson.GetBytesNoCopy(output, "request.contents").Array()
 		if len(contents) != 2 {
 			t.Fatalf("contents len = %d, want 2 when no turn was dropped; output=%s", len(contents), output)
@@ -2878,7 +2927,7 @@ func TestSanitizeAntigravityClaudeGeminiRequestSignatures_MergesAdjacentUserTurn
 			}
 		}`)
 
-		output := sanitizeClaudeSignaturesForTest("claude-sonnet-4-6", inputJSON)
+		output := SanitizeAntigravityClaudeGeminiRequestSignatures("claude-sonnet-4-6", inputJSON)
 		contents := ojson.GetBytesNoCopy(output, "request.contents").Array()
 		if len(contents) != 3 {
 			t.Fatalf("contents len = %d, want 3 (pre-existing [functionResponse, user] boundary preserved); output=%s", len(contents), output)
@@ -2906,7 +2955,7 @@ func TestSanitizeAntigravityClaudeGeminiRequestSignatures_MergesAdjacentUserTurn
 			}
 		}`)
 
-		output := sanitizeClaudeSignaturesForTest("claude-sonnet-4-6", inputJSON)
+		output := SanitizeAntigravityClaudeGeminiRequestSignatures("claude-sonnet-4-6", inputJSON)
 		contents := ojson.GetBytesNoCopy(output, "request.contents").Array()
 		if len(contents) != 3 {
 			t.Fatalf("contents len = %d, want 3 ([model, functionResponse, merged user]); output=%s", len(contents), output)
@@ -2933,7 +2982,7 @@ func TestSanitizeAntigravityClaudeGeminiRequestSignatures_MergesAdjacentUserTurn
 			}
 		}`)
 
-		output := sanitizeClaudeSignaturesForTest("claude-sonnet-4-6", inputJSON)
+		output := SanitizeAntigravityClaudeGeminiRequestSignatures("claude-sonnet-4-6", inputJSON)
 		contents := ojson.GetBytesNoCopy(output, "request.contents").Array()
 		if len(contents) != 2 {
 			t.Fatalf("contents len = %d, want 2 when only an empty user turn was dropped; output=%s", len(contents), output)
@@ -2955,7 +3004,7 @@ func TestSanitizeAntigravityClaudeGeminiRequestSignatures_MergesAdjacentUserTurn
 			}
 		}`)
 
-		output := sanitizeClaudeSignaturesForTest("claude-sonnet-4-6", inputJSON)
+		output := SanitizeAntigravityClaudeGeminiRequestSignatures("claude-sonnet-4-6", inputJSON)
 		contents := ojson.GetBytesNoCopy(output, "request.contents").Array()
 		if len(contents) != 1 {
 			t.Fatalf("contents len = %d, want 1 merged user turn; output=%s", len(contents), output)
@@ -3000,7 +3049,7 @@ func TestSanitizeAntigravityClaudeGeminiRequestSignatures_MergesAdjacentUserTurn
 					}
 				}`)
 
-				output := sanitizeClaudeSignaturesForTest("claude-sonnet-4-6", inputJSON)
+				output := SanitizeAntigravityClaudeGeminiRequestSignatures("claude-sonnet-4-6", inputJSON)
 				contents := ojson.GetBytesNoCopy(output, "request.contents").Array()
 				if len(contents) != 2 {
 					t.Fatalf("contents len = %d, want 2 preserving unmergeable turn; output=%s", len(contents), output)

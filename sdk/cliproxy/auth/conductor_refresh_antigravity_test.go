@@ -78,25 +78,25 @@ func TestAntigravityTokenRefresh408And429AreNotTerminalRevocations(t *testing.T)
 	}
 }
 
-func TestAntigravityRefreshDeletesOnlyConfirmedExpiredCredentials(t *testing.T) {
+func TestAntigravityRefreshFailureRetainsExpiredCredential(t *testing.T) {
 	SetDeleteUnauthorizedAuth(true)
 	t.Cleanup(func() { SetDeleteUnauthorizedAuth(false) })
 
 	retryAfter := time.Hour
 	for _, tc := range []struct {
-		name   string
-		err    error
-		delete bool
+		name     string
+		err      error
+		terminal bool
 	}{
 		{
-			name:   "structured grant revocation",
-			err:    antigravity.TerminalOAuthGrantError("invalid_grant"),
-			delete: true,
+			name:     "structured grant revocation",
+			err:      antigravity.TerminalOAuthGrantError("invalid_grant"),
+			terminal: true,
 		},
 		{
-			name:   "structured grant revocation reported as HTTP 401",
-			err:    unauthorizedAntigravityGrantError{antigravity.TerminalOAuthGrantError("invalid_grant")},
-			delete: true,
+			name:     "structured grant revocation reported as HTTP 401",
+			err:      unauthorizedAntigravityGrantError{antigravity.TerminalOAuthGrantError("invalid_grant")},
+			terminal: true,
 		},
 		{
 			name: "unconfirmed invalid grant",
@@ -127,14 +127,14 @@ func TestAntigravityRefreshDeletesOnlyConfirmedExpiredCredentials(t *testing.T) 
 			}
 			current, exists := manager.GetByID(id)
 			deleted := store.deleted()
-			if tc.delete {
-				if exists || len(deleted) != 1 || deleted[0] != id {
-					t.Fatalf("revoked credential remains registered or persisted: registered=%v, store deletions=%v", exists, deleted)
-				}
-				return
-			}
 			if !exists || len(deleted) != 0 {
 				t.Fatalf("credential was deleted: registered=%v, store deletions=%v", exists, deleted)
+			}
+			if tc.terminal {
+				if !current.Unavailable || !current.RequiresSignIn || !current.NextRefreshAfter.IsZero() {
+					t.Fatalf("terminal refresh state: unavailable=%v, requires sign-in=%v, next refresh=%v", current.Unavailable, current.RequiresSignIn, current.NextRefreshAfter)
+				}
+				return
 			}
 			if current.RequiresSignIn || !current.NextRefreshAfter.After(current.UpdatedAt) {
 				t.Fatalf("unconfirmed refresh rejection was not scheduled for retry: requires sign-in=%v, next refresh=%v", current.RequiresSignIn, current.NextRefreshAfter)
@@ -353,7 +353,7 @@ func TestManagerBackgroundRefresh_PreservesTyped403TOSAndValidationMetadata(t *t
 			tosViolation: true,
 			appealURL:    appealURL,
 		}
-		if gotLast := refreshErrorFromError(non403TOS); gotLast == nil || gotLast.Code == "tos_violation" || len(gotLast.Metadata) > 0 {
+		if gotLast := refreshErrorFromError(non403TOS, false); gotLast == nil || gotLast.Code == "tos_violation" || len(gotLast.Metadata) > 0 {
 			t.Fatalf("refreshErrorFromError(500) = %+v, must not promote to tos_violation", gotLast)
 		}
 		if gotRef := sanitizeRenewalError(authObj, non403TOS); gotRef == nil || gotRef.Code == "tos_violation" || len(gotRef.Metadata) > 0 {
@@ -364,7 +364,7 @@ func TestManagerBackgroundRefresh_PreservesTyped403TOSAndValidationMetadata(t *t
 			msg:                "internal error",
 			validationRequired: true,
 		}
-		if gotLast := refreshErrorFromError(non403Val); gotLast == nil || gotLast.Code == "validation_required" {
+		if gotLast := refreshErrorFromError(non403Val, false); gotLast == nil || gotLast.Code == "validation_required" {
 			t.Fatalf("refreshErrorFromError(500 val) = %+v, must not promote to validation_required", gotLast)
 		}
 		if gotRef := sanitizeRenewalError(authObj, non403Val); gotRef == nil || gotRef.Code == "validation_required" {

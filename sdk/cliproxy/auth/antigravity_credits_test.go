@@ -497,7 +497,7 @@ func TestAntigravityCreditsAdmissionAfterTerminalGrantRejection(t *testing.T) {
 		edit   func(*Auth, *ModelState)
 		status int
 	}{
-		{name: "valid_access_token"},
+		{name: "valid_access_token", status: http.StatusTooManyRequests},
 		{name: "expired_access_token", status: http.StatusTooManyRequests, edit: func(auth *Auth, _ *ModelState) {
 			auth.Metadata["expired"] = now.Add(-time.Hour).Format(time.RFC3339)
 		}},

@@ -2379,10 +2379,6 @@ func isStaleExecutionResult(result Result, current *Auth) bool {
 		return true
 	}
 	staleVersion := result.CredentialVersion < current.CredentialVersion && (result.CredentialVersion > 0 || current.CredentialVersion > 1)
-	if staleVersion && result.Error != nil && result.Error.Code == antigravityTerminalOAuthGrantCode {
-		// This rejection follows the refresh grant even when the access token rotates.
-		return result.RefreshToken == "" || result.RefreshToken != authRefreshToken(current)
-	}
 	if staleVersion && result.Error != nil &&
 		(strings.EqualFold(strings.TrimSpace(result.Provider), "antigravity") || strings.EqualFold(strings.TrimSpace(current.Provider), "antigravity")) &&
 		isAntigravityValidationRequiredError(result.Error) {
@@ -4707,6 +4703,10 @@ func usesUpstreamXAIOAuthLifecycle(auth *Auth) bool {
 	return auth != nil && strings.EqualFold(strings.TrimSpace(auth.Provider), "xai") && auth.AuthKind() == AuthKindOAuth
 }
 
+func usesUpstreamRefreshLifecycle(auth *Auth) bool {
+	return auth != nil && (isAntigravityProvider(auth.Provider) || usesUpstreamXAIOAuthLifecycle(auth))
+}
+
 func upstreamRefreshErrorFromError(err error) *Error {
 	if err == nil {
 		return nil
@@ -5051,7 +5051,7 @@ func sanitizeRenewalError(auth *Auth, err error) *Error {
 	return sanitized
 }
 
-func refreshErrorFromError(err error) *Error {
+func refreshErrorFromError(err error, invalidGrant bool) *Error {
 	if err == nil {
 		return nil
 	}
@@ -5064,7 +5064,7 @@ func refreshErrorFromError(err error) *Error {
 	case isUnauthorizedError(err):
 		authErr.Code = "unauthorized"
 		authErr.Retryable = false
-	case isInvalidGrantError(err):
+	case invalidGrant:
 		authErr.Code = "invalid_grant"
 		authErr.Retryable = false
 	}

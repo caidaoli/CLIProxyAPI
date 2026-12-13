@@ -32,12 +32,17 @@ func TestInteractionsTranslatorsDoNotImportGeminiTranslators(t *testing.T) {
 			if errRead != nil {
 				return errRead
 			}
-			if forbidden.Match(data) {
+			for _, dep := range forbidden.FindAllString(string(data), -1) {
+				// Upstream Antigravity shares its own Gemini media, tool and signature helpers.
+				if scanDir == "internal/translator/antigravity/interactions" && dep == `"github.com/router-for-me/CLIProxyAPI/v8/internal/translator/antigravity/gemini"` {
+					continue
+				}
 				rel, errRel := filepath.Rel(repoRoot, path)
 				if errRel != nil {
 					rel = path
 				}
 				violations = append(violations, rel)
+				break
 			}
 			return nil
 		})

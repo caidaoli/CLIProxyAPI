@@ -1,4 +1,4 @@
-package common
+package gemini
 
 import (
 	"strconv"
@@ -9,12 +9,10 @@ import (
 
 // NormalizeAntigravityRequestDoc applies the native Antigravity wire format.
 func NormalizeAntigravityRequestDoc(doc *ojson.Doc) {
-	NormalizeAntigravityRequestDocAt(doc, "request.")
+	normalizeAntigravityRequestDocAt(doc, "request.")
 }
 
-// NormalizeAntigravityRequestDocAt applies the native Antigravity wire format
-// under the given path prefix, or at the document root when the prefix is empty.
-func NormalizeAntigravityRequestDocAt(doc *ojson.Doc, prefix string) {
+func normalizeAntigravityRequestDocAt(doc *ojson.Doc, prefix string) {
 	if doc == nil {
 		return
 	}

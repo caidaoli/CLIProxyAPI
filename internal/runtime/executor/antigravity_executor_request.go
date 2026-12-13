@@ -22,7 +22,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/misc"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
-	translatorcommon "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/common"
+	antigravitygemini "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/antigravity/gemini"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
@@ -167,7 +167,7 @@ func (e *AntigravityExecutor) prepareAntigravityRequest(ctx context.Context, aut
 			if request := root.Get("request"); request.IsObject() {
 				root = request
 			}
-			if errMedia := translatorcommon.ValidateAntigravityGeminiMedia(root); errMedia != nil {
+			if errMedia := antigravitygemini.ValidateAntigravityGeminiMedia(root); errMedia != nil {
 				return errMedia
 			}
 		}
@@ -770,7 +770,7 @@ func (e *AntigravityExecutor) buildRequestForModelDocRouted(
 	if !isContinuationReq {
 		promptStructuredOutput = helps.PrepareAntigravityClaudeStructuredOutputDoc(modelName, doc)
 	}
-	translatorcommon.NormalizeAntigravityRequestDoc(doc)
+	antigravitygemini.NormalizeAntigravityRequestDoc(doc)
 
 	lowerModel := strings.ToLower(modelName)
 	useAntigravitySchema, isClaudeModel := antigravitySchemaSanitizationFlags(modelName)
@@ -798,7 +798,7 @@ func (e *AntigravityExecutor) buildRequestForModelDocRouted(
 			disableAntigravityPublicCompactionToolExecutionDoc(doc)
 		}
 		if isClaudeModel {
-			translatorcommon.EnsureAntigravityClaudeFunctionCallIDsDoc(modelName, doc)
+			antigravitygemini.EnsureAntigravityClaudeFunctionCallIDsDoc(modelName, doc)
 			// Compaction either has no tools or already disables them; do not
 			// synthesize a callable mode before finalizing its payload.
 			if !isAntigravityPublicCompaction(ctx) && !promptStructuredOutput && !antigravityToolChoiceModeIsNoneDoc(doc) {

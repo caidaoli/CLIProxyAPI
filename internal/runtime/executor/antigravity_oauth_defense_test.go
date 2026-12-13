@@ -53,7 +53,7 @@ func TestAntigravityRejectedGrantBlocksAutomaticRefreshButAllowsExplicitRefresh(
 	}
 }
 
-func TestAntigravityAICodeRejectedGrantPreservesValidBroadToken(t *testing.T) {
+func TestAntigravityAICodeRejectedGrantAppliesUnauthorizedDeletion(t *testing.T) {
 	t.Setenv("USE_AICODE", "")
 	t.Setenv("AICODE_ENDPOINT_URL", "")
 	cliproxyauth.SetDeleteUnauthorizedAuth(true)
@@ -88,9 +88,8 @@ func TestAntigravityAICodeRejectedGrantPreservesValidBroadToken(t *testing.T) {
 	if antigravityStatusCodeFromError(errExec) != http.StatusUnauthorized {
 		t.Fatalf("Execute() error = %v, want rejected-grant 401", errExec)
 	}
-	stored, ok := manager.GetByID(auth.ID)
-	if !ok || !stored.HasValidAccessToken(time.Now()) || stored.RejectedRefreshToken != auth.RejectedRefreshToken {
-		t.Fatal("rejected AICode grant invalidated the usable broad token")
+	if _, ok := manager.GetByID(auth.ID); ok {
+		t.Fatal("credential retained after rejected AICode grant returned 401")
 	}
 }
 

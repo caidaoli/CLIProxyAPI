@@ -10,6 +10,7 @@ import (
 	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/translator/antigravity/gemini"
 	translatorcommon "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/common"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/translator/gemini/common"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
@@ -182,7 +183,7 @@ func buildAntigravityOpenAIWebSearchRequest(model string, payload []byte, source
 	if toolConfig := outDoc.Get("request.toolConfig"); toolConfig.IsObject() && len(toolConfig.Map()) == 0 {
 		_ = outDoc.Delete("request.toolConfig")
 	}
-	translatorcommon.NormalizeAntigravityRequestDoc(outDoc)
+	gemini.NormalizeAntigravityRequestDoc(outDoc)
 	return outDoc.Bytes(), nil
 }
 
@@ -326,22 +327,22 @@ func convertOpenAIRequestToAntigravityChat(modelName string, inputRawJSON []byte
 							}
 						case "image_url":
 							// Only a base64 data URL can be inlined; a remote URL has no equivalent here.
-							if mimeType, data, ok := translatorcommon.NormalizeAntigravityOpenAIDataURL(item.Get("image_url.url").String()); ok {
-								partItems = append(partItems, translatorcommon.AntigravityInlineDataPart(mimeType, data))
+							if mimeType, data, ok := gemini.NormalizeAntigravityOpenAIDataURL(item.Get("image_url.url").String()); ok {
+								partItems = append(partItems, gemini.AntigravityInlineDataPart(mimeType, data))
 							} else {
 								drops.Drop("image_url")
 							}
 						case "video_url":
-							if mimeType, data, ok := translatorcommon.NormalizeAntigravityOpenAIDataURL(item.Get("video_url.url").String()); ok {
-								partItems = append(partItems, translatorcommon.AntigravityInlineDataPart(mimeType, data))
+							if mimeType, data, ok := gemini.NormalizeAntigravityOpenAIDataURL(item.Get("video_url.url").String()); ok {
+								partItems = append(partItems, gemini.AntigravityInlineDataPart(mimeType, data))
 							} else {
 								drops.Drop("video_url")
 							}
 						case "file":
 							filename := item.Get("file.filename").String()
 							fileData := item.Get("file.file_data").String()
-							if mimeType, data, ok := translatorcommon.NormalizeAntigravityOpenAIFileData(filename, fileData); ok {
-								partItems = append(partItems, translatorcommon.AntigravityInlineDataPart(mimeType, data))
+							if mimeType, data, ok := gemini.NormalizeAntigravityOpenAIFileData(filename, fileData); ok {
+								partItems = append(partItems, gemini.AntigravityInlineDataPart(mimeType, data))
 							} else {
 								log.Warn("Missing or invalid file data in user message, skip")
 								drops.Drop("file")
@@ -350,7 +351,7 @@ func convertOpenAIRequestToAntigravityChat(modelName string, inputRawJSON []byte
 							audioData := item.Get("input_audio.data").String()
 							if audioData != "" {
 								mimeType := antigravityOpenAIAudioMIMEType(item.Get("input_audio.format").String())
-								partItems = append(partItems, translatorcommon.AntigravityInlineDataPart(mimeType, audioData))
+								partItems = append(partItems, gemini.AntigravityInlineDataPart(mimeType, audioData))
 							} else {
 								drops.Drop("input_audio")
 							}
@@ -380,8 +381,8 @@ func convertOpenAIRequestToAntigravityChat(modelName string, inputRawJSON []byte
 								partItems = append(partItems, antigravityOpenAITextPart(text))
 							}
 						case "image_url":
-							if mimeType, data, ok := translatorcommon.NormalizeAntigravityOpenAIDataURL(item.Get("image_url.url").String()); ok {
-								partItems = append(partItems, translatorcommon.AntigravityInlineDataPart(mimeType, data))
+							if mimeType, data, ok := gemini.NormalizeAntigravityOpenAIDataURL(item.Get("image_url.url").String()); ok {
+								partItems = append(partItems, gemini.AntigravityInlineDataPart(mimeType, data))
 							}
 						}
 					}
@@ -580,22 +581,23 @@ func convertOpenAIRequestToAntigravityChat(modelName string, inputRawJSON []byte
 	applyOpenAIToolChoiceToAntigravityDoc(outDoc, rawJSON, functionNameMap, allowed, declaredAllowedNames, hasAllowedNativeTools)
 	common.AttachDefaultSafetySettingsDoc(outDoc, "request.safetySettings")
 	summaryCfg := thinking.ExtractSummaryConfig(rawJSON, "openai")
-	thinking.ApplySummaryConfigForModelDoc(outDoc, "antigravity", "", summaryCfg)
+	out := thinking.ApplySummaryConfig(outDoc.Bytes(), "antigravity", summaryCfg)
 	if util.IsClaudeModel(modelName) {
-		translatorcommon.SanitizeAntigravityClaudeGeminiRequestSignaturesDoc(modelName, outDoc)
+		out = gemini.SanitizeAntigravityClaudeGeminiRequestSignatures(modelName, out)
 	}
-	mergeAntigravityOpenAIUserContents(outDoc)
-	translatorcommon.NormalizeAntigravityRequestDoc(outDoc)
-	if errMedia := translatorcommon.ValidateAntigravityGeminiMedia(outDoc.Get("request")); errMedia != nil {
-		return outDoc.Bytes(), errMedia
+	finalDoc := ojson.NewDoc(out)
+	mergeAntigravityOpenAIUserContents(finalDoc)
+	gemini.NormalizeAntigravityRequestDoc(finalDoc)
+	if errMedia := gemini.ValidateAntigravityGeminiMedia(finalDoc.Get("request")); errMedia != nil {
+		return finalDoc.Bytes(), errMedia
 	}
 	if errDrop := drops.Err(); errDrop != nil {
-		return outDoc.Bytes(), errDrop
+		return finalDoc.Bytes(), errDrop
 	}
-	if sawToolMessage && !outDoc.Get("request.contents.0").Exists() {
-		return outDoc.Bytes(), &translatorcommon.UnsupportedPartError{Type: "orphaned tool message"}
+	if sawToolMessage && !finalDoc.Get("request.contents.0").Exists() {
+		return finalDoc.Bytes(), &translatorcommon.UnsupportedPartError{Type: "orphaned tool message"}
 	}
-	return outDoc.Bytes(), nil
+	return finalDoc.Bytes(), nil
 }
 
 func antigravityOpenAITextPart(text string) []byte {
@@ -621,8 +623,8 @@ func antigravityOpenAIToolResponseContent(content ojson.Result) (string, [][]byt
 				texts = append(texts, text)
 			}
 		case "image_url":
-			if mimeType, data, ok := translatorcommon.NormalizeAntigravityOpenAIDataURL(item.Get("image_url.url").String()); ok {
-				if part := translatorcommon.AntigravityInlineDataPart(mimeType, data); part != nil {
+			if mimeType, data, ok := gemini.NormalizeAntigravityOpenAIDataURL(item.Get("image_url.url").String()); ok {
+				if part := gemini.AntigravityInlineDataPart(mimeType, data); part != nil {
 					media = append(media, part)
 					continue
 				}

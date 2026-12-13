@@ -1,24 +1,23 @@
-package common_test
+package gemini
 
 import (
 	"errors"
 	"testing"
 
 	"github.com/MoeForge/moego/ojson"
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/translator/antigravity/gemini"
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/translator/common"
+	translatorcommon "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/common"
 )
 
 func TestAntigravityGeminiValidatesMIMEBeforeMovingToolAttachments(t *testing.T) {
 	const prefix = `{"contents":[{"role":"model","parts":[{"functionCall":{"name":"read","id":"one"}}]},{"role":"user","parts":[{"functionResponse":{"name":"read","id":"one","response":{"result":"ok"}}},{"inline_data":{"data":"JVBERi0=",`
 	for _, mimeType := range []string{"", "Application/Octet-Stream; x=generic"} {
-		_, err := gemini.ConvertGeminiRequestToAntigravity("gemini-3-flash", []byte(prefix+`"mime_type":"`+mimeType+`"}}]}]}`), false)
-		var unsupported *common.UnsupportedPartError
+		_, err := ConvertGeminiRequestToAntigravity("gemini-3-flash", []byte(prefix+`"mime_type":"`+mimeType+`"}}]}]}`), false)
+		var unsupported *translatorcommon.UnsupportedPartError
 		if !errors.As(err, &unsupported) || unsupported.StatusCode() != 400 || !unsupported.IsRequestScoped() {
 			t.Fatalf("MIME %q: expected request-scoped HTTP 400, got %v", mimeType, err)
 		}
 	}
-	body, err := gemini.ConvertGeminiRequestToAntigravity("gemini-3-flash", []byte(prefix+`"mime_type":"application/pdf"}}]}]}`), false)
+	body, err := ConvertGeminiRequestToAntigravity("gemini-3-flash", []byte(prefix+`"mime_type":"application/pdf"}}]}]}`), false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -33,7 +32,7 @@ func TestAntigravityGeminiRejectsNestedAndSystemOctetStream(t *testing.T) {
 		`{"contents":[{"parts":[{"function_response":{"parts":[{"file_data":{"mime_type":"application/octet-stream","file_uri":"gs://bucket/file"}}]}}]}]}`,
 		`{"system_instruction":{"parts":[{"inlineData":{"mimeType":"application/octet-stream","data":"QUJD"}}]},"contents":[{"parts":[{"text":"hello"}]}]}`,
 	} {
-		if _, err := gemini.ConvertGeminiRequestToAntigravity("gemini-3-flash", []byte(input), false); err == nil {
+		if _, err := ConvertGeminiRequestToAntigravity("gemini-3-flash", []byte(input), false); err == nil {
 			t.Fatalf("invalid media passed validation: %s", input)
 		}
 	}
@@ -84,10 +83,10 @@ func TestValidateAntigravityGeminiMediaIgnoresNullMediaFields(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if err := common.ValidateAntigravityGeminiMedia(ojson.Parse(tc.input)); err != nil {
+			if err := ValidateAntigravityGeminiMedia(ojson.Parse(tc.input)); err != nil {
 				t.Fatalf("ValidateAntigravityGeminiMedia(%s) unexpected error: %v", tc.input, err)
 			}
-			if _, err := gemini.ConvertGeminiRequestToAntigravity("gemini-3-flash", []byte(tc.input), false); err != nil {
+			if _, err := ConvertGeminiRequestToAntigravity("gemini-3-flash", []byte(tc.input), false); err != nil {
 				t.Fatalf("ConvertGeminiRequestToAntigravity(%s) unexpected error: %v", tc.input, err)
 			}
 		})
@@ -119,72 +118,16 @@ func TestValidateAntigravityGeminiMediaNullCamelDoesNotShadowSnakeCaseValidation
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			err := common.ValidateAntigravityGeminiMedia(ojson.Parse(tc.input))
-			var unsupported *common.UnsupportedPartError
+			err := ValidateAntigravityGeminiMedia(ojson.Parse(tc.input))
+			var unsupported *translatorcommon.UnsupportedPartError
 			if !errors.As(err, &unsupported) || unsupported.StatusCode() != 400 || !unsupported.IsRequestScoped() || unsupported.Type != tc.wantType {
 				t.Fatalf("ValidateAntigravityGeminiMedia(%s) = %v, want UnsupportedPartError{Type:%q}", tc.input, err, tc.wantType)
 			}
-			_, errConvert := gemini.ConvertGeminiRequestToAntigravity("gemini-3-flash", []byte(tc.input), false)
-			var convertUnsupported *common.UnsupportedPartError
+			_, errConvert := ConvertGeminiRequestToAntigravity("gemini-3-flash", []byte(tc.input), false)
+			var convertUnsupported *translatorcommon.UnsupportedPartError
 			if !errors.As(errConvert, &convertUnsupported) || convertUnsupported.StatusCode() != 400 || !convertUnsupported.IsRequestScoped() || convertUnsupported.Type != tc.wantType {
 				t.Fatalf("ConvertGeminiRequestToAntigravity(%s) = %v, want UnsupportedPartError{Type:%q}", tc.input, errConvert, tc.wantType)
 			}
 		})
 	}
-}
-
-func TestNormalizeAntigravityInlineDataPart_RequiresObject(t *testing.T) {
-	t.Run("null_inlineData_falls_back_to_inline_data", func(t *testing.T) {
-		part := ojson.Parse(`{"inlineData":null,"inline_data":{"mime_type":"image/png","data":"QUJD"}}`)
-		got, ok := common.NormalizeAntigravityInlineDataPart(part)
-		if !ok {
-			t.Fatalf("common.NormalizeAntigravityInlineDataPart() ok = false, want true")
-		}
-		if mimeType := ojson.GetBytesNoCopy(got, "inlineData.mimeType").String(); mimeType != "image/png" {
-			t.Errorf("inlineData.mimeType = %q, want image/png; got=%s", mimeType, got)
-		}
-		if data := ojson.GetBytesNoCopy(got, "inlineData.data").String(); data != "QUJD" {
-			t.Errorf("inlineData.data = %q, want QUJD; got=%s", data, got)
-		}
-	})
-
-	t.Run("non_object_inlineData_falls_back_to_inline_data", func(t *testing.T) {
-		for _, rawVal := range []string{`false`, `"bad"`, `123`, `[]`} {
-			part := ojson.Parse(`{"inlineData":` + rawVal + `,"inline_data":{"mime_type":"image/jpeg","data":"WFlZ"}}`)
-			got, ok := common.NormalizeAntigravityInlineDataPart(part)
-			if !ok {
-				t.Fatalf("inlineData=%s: common.NormalizeAntigravityInlineDataPart() ok = false, want true", rawVal)
-			}
-			if data := ojson.GetBytesNoCopy(got, "inlineData.data").String(); data != "WFlZ" {
-				t.Errorf("inlineData=%s: inlineData.data = %q, want WFlZ; got=%s", rawVal, data, got)
-			}
-		}
-	})
-
-	t.Run("null_or_non_object_inline_data_and_part_return_false", func(t *testing.T) {
-		cases := []string{
-			`{"inline_data":null}`,
-			`{"inline_data":"QUJD"}`,
-			`{"inlineData":null,"inline_data":null}`,
-			`null`,
-			`"text"`,
-			`[]`,
-		}
-		for _, raw := range cases {
-			if got, ok := common.NormalizeAntigravityInlineDataPart(ojson.Parse(raw)); ok {
-				t.Errorf("input %s: ok = true (got=%s), want false", raw, got)
-			}
-		}
-	})
-
-	t.Run("camelCase_object_takes_precedence", func(t *testing.T) {
-		part := ojson.Parse(`{"inlineData":{"mimeType":"image/png","data":"CAMEL"},"inline_data":{"mime_type":"image/jpeg","data":"SNAKE"}}`)
-		got, ok := common.NormalizeAntigravityInlineDataPart(part)
-		if !ok {
-			t.Fatalf("common.NormalizeAntigravityInlineDataPart() ok = false, want true")
-		}
-		if data := ojson.GetBytesNoCopy(got, "inlineData.data").String(); data != "CAMEL" {
-			t.Errorf("inlineData.data = %q, want CAMEL; got=%s", data, got)
-		}
-	})
 }

@@ -13,6 +13,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/cache"
 	sigcompat "github.com/router-for-me/CLIProxyAPI/v8/internal/signature"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
+	antigravitygemini "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/antigravity/gemini"
 	translatorcommon "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/common"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/translator/gemini/common"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
@@ -1014,7 +1015,7 @@ func convertClaudeRequestToAntigravityWithWebSearchContext(ctx context.Context, 
 		out = sigcompat.SanitizeGeminiSystemInstruction(out, "request.contents")
 	}
 	finalDoc := ojson.NewDoc(out)
-	translatorcommon.NormalizeAntigravityRequestDoc(finalDoc)
+	antigravitygemini.NormalizeAntigravityRequestDoc(finalDoc)
 	return finalDoc.Bytes(), drops.Err()
 }
 
@@ -1025,7 +1026,7 @@ func claudeBase64InlineData(source ojson.Result) []byte {
 	if source.Get("type").String() != "base64" {
 		return nil
 	}
-	return translatorcommon.AntigravityInlineDataPart(source.Get("media_type").String(), source.Get("data").String())
+	return antigravitygemini.AntigravityInlineDataPart(source.Get("media_type").String(), source.Get("data").String())
 }
 
 func validateClaudeAttachmentMIME(content ojson.Result) error {
@@ -1043,7 +1044,7 @@ func validateClaudeAttachmentMIME(content ojson.Result) error {
 		switch source.Get("type").String() {
 		case "base64":
 			if source.Get("data").String() != "" {
-				return translatorcommon.ValidateAntigravityMediaMIMEType(source.Get("media_type").String())
+				return antigravitygemini.ValidateAntigravityMediaMIMEType(source.Get("media_type").String())
 			}
 		case "content":
 			return validateClaudeAttachmentMIME(source.Get("content"))

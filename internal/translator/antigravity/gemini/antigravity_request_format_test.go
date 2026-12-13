@@ -1,4 +1,4 @@
-package common_test
+package gemini
 
 import (
 	"fmt"
@@ -6,7 +6,6 @@ import (
 	"testing"
 
 	"github.com/MoeForge/moego/ojson"
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/translator/common"
 )
 
 func buildToolHeavyAntigravityRequest(turns int, useResultKey bool) []byte {
@@ -162,7 +161,7 @@ func TestNormalizeAntigravityFunctionResponseResultsSemantics(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			doc := ojson.NewDocString(tc.input)
-			common.NormalizeAntigravityRequestDocAt(doc, tc.prefix)
+			normalizeAntigravityFunctionResponseResultsDoc(doc, tc.prefix)
 			tc.validate(t, doc.Bytes())
 		})
 	}
@@ -174,10 +173,10 @@ func TestNormalizeAntigravityFunctionResponseResultsNoOpAllocs(t *testing.T) {
 
 		allocs := testing.AllocsPerRun(5, func() {
 			doc := ojson.NewDoc(input)
-			common.NormalizeAntigravityRequestDocAt(doc, "request.")
+			normalizeAntigravityFunctionResponseResultsDoc(doc, "request.")
 		})
 		if allocs > 5 {
-			t.Fatalf("no-op common.NormalizeAntigravityRequestDocAt allocated %.0f objects/op for 64 turns, want <= 5", allocs)
+			t.Fatalf("no-op normalizeAntigravityFunctionResponseResultsDoc allocated %.0f objects/op for 64 turns, want <= 5", allocs)
 		}
 	})
 
@@ -196,10 +195,10 @@ func TestNormalizeAntigravityFunctionResponseResultsNoOpAllocs(t *testing.T) {
 
 		allocs := testing.AllocsPerRun(5, func() {
 			doc := ojson.NewDoc(input)
-			common.NormalizeAntigravityRequestDocAt(doc, "request.")
+			normalizeAntigravityFunctionResponseResultsDoc(doc, "request.")
 		})
 		if allocs > 5 {
-			t.Fatalf("no-op escaped output common.NormalizeAntigravityRequestDocAt allocated %.0f objects/op for 64 turns, want <= 5", allocs)
+			t.Fatalf("no-op escaped output normalizeAntigravityFunctionResponseResultsDoc allocated %.0f objects/op for 64 turns, want <= 5", allocs)
 		}
 	})
 }
@@ -209,7 +208,7 @@ func TestNormalizeAntigravityFunctionResponseResultsRewriteAllocs(t *testing.T) 
 
 	// Verify rewrite correctness across every turn (ensures buffer reuse never aliases earlier outputs).
 	checkDoc := ojson.NewDoc(input)
-	common.NormalizeAntigravityRequestDocAt(checkDoc, "request.")
+	normalizeAntigravityFunctionResponseResultsDoc(checkDoc, "request.")
 	out := checkDoc.Bytes()
 	payload := strings.Repeat("x", 256)
 	for i := 0; i < 64; i++ {
@@ -226,12 +225,12 @@ func TestNormalizeAntigravityFunctionResponseResultsRewriteAllocs(t *testing.T) 
 
 	allocs := testing.AllocsPerRun(5, func() {
 		doc := ojson.NewDoc(input)
-		common.NormalizeAntigravityRequestDocAt(doc, "request.")
+		normalizeAntigravityFunctionResponseResultsDoc(doc, "request.")
 	})
 	// Before optimization this allocates ~2400+ objects/op due to contents.Array(),
 	// parts.Array(), eager fmt.Sprintf, field+".response", response.Map(), and
 	// separate SetRaw+Delete mutations.
 	if allocs > 800 {
-		t.Fatalf("rewrite common.NormalizeAntigravityRequestDocAt allocated %.0f objects/op for 64 turns, want <= 800", allocs)
+		t.Fatalf("rewrite normalizeAntigravityFunctionResponseResultsDoc allocated %.0f objects/op for 64 turns, want <= 800", allocs)
 	}
 }

@@ -172,19 +172,14 @@ func (m *Manager) codexAutoRefreshUnavailable(a *Auth, now time.Time) bool {
 	return !hasSIWC
 }
 
-func (m *Manager) skipAntigravityLazyBackgroundRefresh(auth *Auth) bool {
-	// A rejected grant only needs the local expiry transition.
-	return m.antigravityRefreshPolicy(auth).mode == "lazy" && !authHasUnchangedRejectedRefreshToken(auth)
-}
-
 func (m *Manager) shouldRefresh(a *Auth, now time.Time) bool {
-	if a == nil || m.codexAutoRefreshUnavailable(a, now) || m.shouldSkipAntigravityTOSRefresh(a) || m.skipAntigravityLazyBackgroundRefresh(a) {
+	if a == nil || m.codexAutoRefreshUnavailable(a, now) || m.shouldSkipAntigravityTOSRefresh(a) || m.antigravityRefreshPolicy(a).mode == "lazy" {
 		return false
 	}
 	if hasUnauthorizedAuthFailure(a) || hasDisabledInvalidGrantFailure(a) || hasClaudeAccountOnHoldDisabled(a) {
 		return false
 	}
-	if !usesUpstreamXAIOAuthLifecycle(a) && hasTerminalRefreshAuthFailure(a) && !a.HasValidAccessToken(now) && a.NextRefreshAfter.IsZero() {
+	if !usesUpstreamRefreshLifecycle(a) && hasTerminalRefreshAuthFailure(a) && !a.HasValidAccessToken(now) && a.NextRefreshAfter.IsZero() {
 		return false
 	}
 	if !a.NextRefreshAfter.IsZero() && now.Before(a.NextRefreshAfter) {
@@ -416,7 +411,7 @@ func lookupMetadataTime(meta map[string]any, keys ...string) (time.Time, bool) {
 func (m *Manager) markRefreshPending(loop *authAutoRefreshLoop, id string, registrationEpoch uint64, now time.Time) *authRefreshJob {
 	m.mu.Lock()
 	auth := m.auths[id]
-	if auth == nil || auth.RegistrationEpoch != registrationEpoch || hasUnauthorizedAuthFailure(auth) || hasDisabledInvalidGrantFailure(auth) || hasClaudeAccountOnHoldDisabled(auth) || m.shouldSkipAntigravityTOSRefresh(auth) || m.skipAntigravityLazyBackgroundRefresh(auth) {
+	if auth == nil || auth.RegistrationEpoch != registrationEpoch || hasUnauthorizedAuthFailure(auth) || hasDisabledInvalidGrantFailure(auth) || hasClaudeAccountOnHoldDisabled(auth) || m.shouldSkipAntigravityTOSRefresh(auth) || m.antigravityRefreshPolicy(auth).mode == "lazy" {
 		m.mu.Unlock()
 		return nil
 	}
@@ -424,7 +419,7 @@ func (m *Manager) markRefreshPending(loop *authAutoRefreshLoop, id string, regis
 		m.mu.Unlock()
 		return nil
 	}
-	if !usesUpstreamXAIOAuthLifecycle(auth) && hasTerminalRefreshAuthFailure(auth) && !auth.HasValidAccessToken(now) && auth.NextRefreshAfter.IsZero() {
+	if !usesUpstreamRefreshLifecycle(auth) && hasTerminalRefreshAuthFailure(auth) && !auth.HasValidAccessToken(now) && auth.NextRefreshAfter.IsZero() {
 		m.mu.Unlock()
 		return nil
 	}
@@ -508,7 +503,7 @@ func (m *Manager) beginAutoRefreshJob(ctx context.Context, job *authRefreshJob) 
 	if ctx.Err() != nil || m.refreshJobs[job.id] != job || auth == nil || auth.RegistrationEpoch != job.registrationEpoch {
 		return nil, false
 	}
-	if m.shouldSkipAntigravityTOSRefresh(auth) || m.skipAntigravityLazyBackgroundRefresh(auth) {
+	if m.shouldSkipAntigravityTOSRefresh(auth) || m.antigravityRefreshPolicy(auth).mode == "lazy" {
 		return nil, false
 	}
 	job.running = true
@@ -2089,9 +2084,7 @@ func (m *Manager) refreshAuthForRequestAtVersion(ctx context.Context, id, failed
 	if exec == nil {
 		return nil, errors.New("auth or executor not found")
 	}
-	// xAI OAuth keeps the upstream refresh lifecycle: fork-only policies
-	// (missing-token rejection, terminal classification, deletion) are skipped.
-	useUpstreamXAI := usesUpstreamXAIOAuthLifecycle(auth)
+	useUpstreamRefresh := usesUpstreamRefreshLifecycle(auth)
 	if strings.EqualFold(strings.TrimSpace(auth.Provider), "codex") {
 		if resolver, okResolver := store.(interface {
 			RefreshJournalFor(*Auth) (codex.RefreshJournal, error)
@@ -2134,7 +2127,7 @@ func (m *Manager) refreshAuthForRequestAtVersion(ctx context.Context, id, failed
 			return nil, errors.New("credential refresh deferred")
 		}
 	}
-	if isBackgroundRefreshContext(ctx) && !forceRefresh && m.skipAntigravityLazyBackgroundRefresh(auth) {
+	if isBackgroundRefreshContext(ctx) && !forceRefresh && m.antigravityRefreshPolicy(auth).mode == "lazy" {
 		return nil, errors.New("antigravity background refresh disabled in lazy mode")
 	}
 	if isBackgroundRefreshContext(ctx) && m.shouldSkipAntigravityTOSRefresh(auth) && !forceRefresh {
@@ -2192,7 +2185,7 @@ func (m *Manager) refreshAuthForRequestAtVersion(ctx context.Context, id, failed
 			return nil, errors.New("refresh token requires sign-in")
 		}
 		// Access token has expired (or was rejected by a 401) while refresh grant remains terminally rejected.
-		deleteExpired := !useUpstreamXAI && deleteUnauthorizedAuth.Load()
+		deleteExpired := !useUpstreamRefresh && deleteUnauthorizedAuth.Load()
 		if deleteExpired {
 			unlockLifecycle := m.lockAuthLifecycle(id)
 			defer unlockLifecycle()
@@ -2308,7 +2301,7 @@ func (m *Manager) refreshAuthForRequestAtVersion(ctx context.Context, id, failed
 	if credentialVersion != 0 && err != nil && ctx != nil && ctx.Err() != nil && !codex.IsRefreshOutcomeUnknown(err) {
 		return nil, ctx.Err()
 	}
-	if err == nil && !useUpstreamXAI {
+	if err == nil && !useUpstreamRefresh {
 		// A refresh that hands back no access token is not a success. Accepting it
 		// would overwrite a credential that still works with an empty string, then
 		// persist that and report the auth as healthy. Keep the previous token and
@@ -2589,16 +2582,18 @@ func isPureRefreshRequestStopError(provider string, err error) bool {
 func (m *Manager) recordRefreshFailure(ctx context.Context, id string, base *Auth, failedAccessToken string, credentialVersion uint64, forceRefresh bool, now time.Time, err error) error {
 	useUpstreamXAI := usesUpstreamXAIOAuthLifecycle(base)
 	isAntigravity := isAntigravityProvider(base.Provider)
+	useUpstreamRefresh := useUpstreamXAI || isAntigravity
 	terminalRefresh := isTerminalRefreshError(base, err)
-	if !useUpstreamXAI && !isAntigravity {
+	if !useUpstreamRefresh {
 		terminalRefresh = terminalRefresh || isPermanentRefreshAuthError(err)
 	}
+	invalidGrant := isInvalidGrantError(err)
 	sanitizedRefreshErr := sanitizeRenewalError(base, err)
 	var refreshErr *Error
 	if useUpstreamXAI {
 		refreshErr = upstreamRefreshErrorFromError(err)
 	} else {
-		refreshErr = refreshErrorFromError(err)
+		refreshErr = refreshErrorFromError(err, !isAntigravity && invalidGrant)
 	}
 	if !isTOSViolationResultError(sanitizedRefreshErr) && isTOSViolationResultError(refreshErr) {
 		sanitizedRefreshErr = refreshErr
@@ -2607,7 +2602,7 @@ func (m *Manager) recordRefreshFailure(ctx context.Context, id string, base *Aut
 	accountOnHoldRefresh := isClaudeAccountOnHoldRefreshError(base, err)
 	// An in-session 401 may carry the rejected token before it is recorded on the auth.
 	baseAccessRejected := failedAccessToken != "" && authAccessToken(base) == failedAccessToken
-	deleteTerminal := !useUpstreamXAI && terminalRefresh && !tosViolationRefresh && !accountOnHoldRefresh &&
+	deleteTerminal := !useUpstreamRefresh && terminalRefresh && !tosViolationRefresh && !accountOnHoldRefresh &&
 		!codex.IsRefreshOutcomeUnknown(err) && sanitizedRefreshErr.Code != "refresh_outcome_unknown" &&
 		(!base.HasValidAccessToken(now) || baseAccessRejected) && deleteUnauthorizedAuth.Load()
 	if deleteTerminal {
@@ -2617,7 +2612,6 @@ func (m *Manager) recordRefreshFailure(ctx context.Context, id string, base *Aut
 		defer releaseMutation()
 	}
 	unauthorized := isUnauthorizedError(err)
-	invalidGrant := isInvalidGrantError(err)
 	if useUpstreamXAI {
 		unauthorized = isUpstreamUnauthorizedError(err)
 	} else if isAntigravity {

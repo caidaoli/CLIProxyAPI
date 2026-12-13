@@ -114,6 +114,7 @@ func TestManager_RefreshAuth_HandlesBlankAccessTokenByProviderLifecycle(t *testi
 	}{
 		{provider: "claude", wantToken: "working-access-token", wantError: true},
 		{provider: "xai", wantRefreshed: true},
+		{provider: "antigravity", wantRefreshed: true},
 	} {
 		t.Run(tc.provider, func(t *testing.T) {
 			ctx := context.Background()

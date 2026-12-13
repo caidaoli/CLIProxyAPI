@@ -1181,17 +1181,16 @@ func (e *antigravityCreditsPreparationExecutor) PrepareRequestAuth(ctx context.C
 	return e.AntigravityExecutor.PrepareRequestAuth(ctx, auth)
 }
 
-func TestAntigravityCreditsPreparationPreservesValidAccessToken(t *testing.T) {
+func TestAntigravityCreditsPreparationDeletesUnauthorizedCredential(t *testing.T) {
 	const model = "claude-credits-prepare-test"
 	for _, tc := range []struct {
 		name         string
 		expiresIn    time.Duration
 		refreshToken string
 		wantHost     string
-		keep         bool
 	}{
-		{name: "missing_refresh_token", expiresIn: 4 * time.Minute, keep: true},
-		{name: "rejected_refresh_token", expiresIn: 4 * time.Minute, refreshToken: "refresh-token", wantHost: "oauth2.googleapis.com", keep: true},
+		{name: "missing_refresh_token", expiresIn: 4 * time.Minute},
+		{name: "rejected_refresh_token", expiresIn: 4 * time.Minute, refreshToken: "refresh-token", wantHost: "oauth2.googleapis.com"},
 		{name: "expired_access_token", expiresIn: -time.Minute},
 		{name: "rejected_access_token", expiresIn: time.Hour, wantHost: "daily-cloudcode-pa.googleapis.com"},
 	} {
@@ -1228,8 +1227,6 @@ func TestAntigravityCreditsPreparationPreservesValidAccessToken(t *testing.T) {
 						Body:       io.NopCloser(strings.NewReader(`{"error":"unauthorized"}`)),
 					}, nil
 				})})
-				const otherModel = "claude-credits-prepare-other-model"
-				cooldownUntil := now.Add(15 * time.Minute)
 				credential := &cliproxyauth.Auth{
 					ID:       id,
 					Provider: "antigravity",
@@ -1239,11 +1236,6 @@ func TestAntigravityCreditsPreparationPreservesValidAccessToken(t *testing.T) {
 						"refresh_token": tc.refreshToken,
 						"expired":       now.Add(time.Hour).Format(time.RFC3339),
 					},
-					ModelStates: map[string]*cliproxyauth.ModelState{otherModel: {
-						Unavailable:    true,
-						NextRetryAfter: cooldownUntil,
-						Quota:          cliproxyauth.QuotaState{Exceeded: true, NextRecoverAt: cooldownUntil},
-					}},
 				}
 				registered, errRegister := manager.Register(ctx, credential)
 				if errRegister != nil {
@@ -1270,15 +1262,8 @@ func TestAntigravityCreditsPreparationPreservesValidAccessToken(t *testing.T) {
 				if host != tc.wantHost {
 					t.Fatalf("upstream host = %q, want %q", host, tc.wantHost)
 				}
-				stored, ok := manager.GetByID(id)
-				if ok != tc.keep {
-					t.Fatalf("credential retained = %v, want %v (request error = %v)", ok, tc.keep, err)
-				}
-				if tc.keep {
-					state := stored.ModelStates[otherModel]
-					if !stored.HasValidAccessToken(now) || state == nil || !state.NextRetryAfter.Equal(cooldownUntil) {
-						t.Fatalf("preparation changed the valid token or its existing model cooldown: %+v", state)
-					}
+				if _, ok := manager.GetByID(id); ok {
+					t.Fatalf("unauthorized credential retained after credits preparation: %v", err)
 				}
 			})
 		}
