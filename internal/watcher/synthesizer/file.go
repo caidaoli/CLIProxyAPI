@@ -8,13 +8,10 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"strconv"
 	"strings"
 
 	"github.com/MoeForge/moego/json"
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/codex"
-	kimiauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/kimi"
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	sdkauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 	log "github.com/sirupsen/logrus"
@@ -94,61 +91,63 @@ func SynthesizeAuthFile(ctx *SynthesisContext, fullPath string, data []byte) ([]
 // SynthesizeAuthFileDetailed generates Auth entries for one auth JSON file payload
 // and reports whether a plugin auth parser claimed the file.
 func SynthesizeAuthFileDetailed(ctx *SynthesisContext, fullPath string, data []byte) ([]*coreauth.Auth, bool, error) {
-	auths, handled, errPlugin := SynthesizePluginAuthFile(ctx, fullPath, data)
+	if ctx == nil {
+		return nil, false, fmt.Errorf("auth file payload is empty")
+	}
+	metadata, excluded, errDecode := decodeAuthFileMetadata(fullPath, data)
+	if errDecode != nil {
+		return nil, false, errDecode
+	}
+	provider, pluginRequired := sdkauth.OAuthFileProvider(metadata)
+	auths, handled, errPlugin := synthesizePluginFileAuths(ctx, fullPath, data, metadata, excluded, provider)
 	if errPlugin != nil && ctx.StrictFileParsing {
 		return nil, handled, errPlugin
 	}
 	if errPlugin == nil && handled {
 		return auths, true, nil
 	}
-	result, errNative := SynthesizeNativeAuthFile(ctx, fullPath, data)
-	if errNative != nil {
-		return nil, false, errNative
+	if provider == "" || pluginRequired {
+		return nil, false, nil
 	}
-	return result.Auths, false, nil
+	auths, errNative := synthesizeNativeFileAuths(ctx, fullPath, data, metadata, excluded, provider)
+	return auths, false, errNative
 }
 
-// resolveFileAuthKind decides the shared auth_kind for a synthesized file credential.
-func resolveFileAuthKind(metadata map[string]any) string {
-	if kind, ok := metadata["auth_kind"].(string); ok {
-		if normalized := strings.ToLower(strings.TrimSpace(kind)); normalized != "" {
-			switch normalized {
-			case coreauth.AuthKindAPIKey, "api_key", "api-key":
-				return coreauth.AuthKindAPIKey
-			case coreauth.AuthKindOAuth, "oauth2":
-				return coreauth.AuthKindOAuth
-			}
-		}
+// decodeAuthFileMetadata keeps usable entries from legacy exclusion lists.
+func decodeAuthFileMetadata(fullPath string, data []byte) (map[string]any, []string, error) {
+	if len(data) == 0 {
+		return nil, nil, fmt.Errorf("auth file payload is empty")
 	}
-	return coreauth.AuthKindOAuth
+	metadata, excluded, errDecode := sdkauth.DecodeOAuthFileMetadata(data, false)
+	if errDecode != nil {
+		if !errors.Is(errDecode, sdkauth.ErrInvalidOAuthExclusions) {
+			return nil, nil, fmt.Errorf("parse auth file %s: %w", filepath.Base(fullPath), errDecode)
+		}
+		log.WithError(errDecode).Warnf("ignoring invalid excluded models in auth file %s", filepath.Base(fullPath))
+	}
+	return metadata, excluded, nil
 }
 
 // SynthesizeNativeAuthFile generates native auth entries without invoking plugin parsing.
 func SynthesizeNativeAuthFile(ctx *SynthesisContext, fullPath string, data []byte) (NativeAuthFileResult, error) {
-	if ctx == nil || len(data) == 0 {
+	if ctx == nil {
 		return NativeAuthFileResult{}, fmt.Errorf("auth file payload is empty")
 	}
-	var metadata map[string]any
-	if errUnmarshal := json.Unmarshal(data, &metadata); errUnmarshal != nil {
-		return NativeAuthFileResult{}, fmt.Errorf("parse auth file: %w", errUnmarshal)
+	metadata, excluded, errDecode := decodeAuthFileMetadata(fullPath, data)
+	if errDecode != nil {
+		return NativeAuthFileResult{}, errDecode
 	}
-	coreauth.NormalizeCredentialMetadata(metadata)
-	if errWeight := coreauth.ValidateAuthWeight(&coreauth.Auth{Metadata: metadata}); errWeight != nil {
-		return NativeAuthFileResult{}, fmt.Errorf("invalid weight in %s: %w", filepath.Base(fullPath), errWeight)
+	provider, pluginRequired := sdkauth.OAuthFileProvider(metadata)
+	result := NativeAuthFileResult{Provider: provider}
+	if provider == "" || pluginRequired {
+		return result, nil
 	}
-	t, _ := metadata["type"].(string)
-	provider := strings.ToLower(strings.TrimSpace(t))
-	if provider == "gemini" {
-		provider = "gemini-cli"
-	}
-	auths, errSynthesize := synthesizeNativeFileAuths(ctx, fullPath, metadata, provider)
+	auths, errSynthesize := synthesizeNativeFileAuths(ctx, fullPath, data, metadata, excluded, provider)
 	if errSynthesize != nil {
 		return NativeAuthFileResult{}, errSynthesize
 	}
-	for _, auth := range auths {
-		auth.BindFileSnapshot(fullPath, data)
-	}
-	return NativeAuthFileResult{Provider: provider, Auths: auths}, nil
+	result.Auths = auths
+	return result, nil
 }
 
 // SynthesizePluginAuthFile generates plugin auth entries when a plugin handles the file.
@@ -156,23 +155,23 @@ func SynthesizePluginAuthFile(ctx *SynthesisContext, fullPath string, data []byt
 	if ctx == nil || ctx.PluginAuthParser == nil {
 		return nil, false, nil
 	}
-	var metadata map[string]any
-	if errUnmarshal := json.Unmarshal(data, &metadata); errUnmarshal != nil {
-		return nil, false, fmt.Errorf("parse plugin auth file: %w", errUnmarshal)
+	metadata, excluded, errDecode := decodeAuthFileMetadata(fullPath, data)
+	if errDecode != nil {
+		return nil, false, errDecode
 	}
-	coreauth.NormalizeCredentialMetadata(metadata)
-	if errWeight := coreauth.ValidateAuthWeight(&coreauth.Auth{Metadata: metadata}); errWeight != nil {
-		return nil, false, fmt.Errorf("invalid weight in %s: %w", filepath.Base(fullPath), errWeight)
+	provider, _ := sdkauth.OAuthFileProvider(metadata)
+	return synthesizePluginFileAuths(ctx, fullPath, data, metadata, excluded, provider)
+}
+
+func synthesizePluginFileAuths(ctx *SynthesisContext, fullPath string, data []byte, metadata map[string]any, excluded []string, provider string) ([]*coreauth.Auth, bool, error) {
+	if ctx.PluginAuthParser == nil {
+		return nil, false, nil
 	}
-	t, _ := metadata["type"].(string)
-	provider := strings.ToLower(strings.TrimSpace(t))
-	if provider == "gemini" {
-		provider = "gemini-cli"
-	}
+	defaultFileName := filepath.Base(fullPath)
 	auths, handled, errParse := parsePluginFileAuths(ctx.PluginAuthParser, pluginapi.AuthParseRequest{
 		Provider: provider,
 		Path:     fullPath,
-		FileName: filepath.Base(fullPath),
+		FileName: defaultFileName,
 		RawJSON:  data,
 	}, ctx.AuthDir)
 	if errParse != nil || !handled {
@@ -180,33 +179,14 @@ func SynthesizePluginAuthFile(ctx *SynthesisContext, fullPath string, data []byt
 	}
 	if ctx.StrictFileParsing {
 		for _, auth := range auths {
-			if auth == nil {
-				continue
-			}
 			if errWeight := coreauth.ValidateAuthWeight(auth); errWeight != nil {
-				return nil, true, fmt.Errorf("invalid plugin auth weight in %s: %w", filepath.Base(fullPath), errWeight)
+				return nil, true, fmt.Errorf("invalid plugin auth weight in %s: %w", defaultFileName, errWeight)
 			}
 		}
 	}
-	decorated, errDecorate := decoratePluginFileAuths(ctx, fullPath, metadata, compactPluginAuths(auths))
-	if errDecorate != nil {
-		return nil, true, errDecorate
-	}
-	for _, auth := range decorated {
-		auth.BindFileSnapshot(fullPath, data)
-	}
-	return decorated, true, nil
-}
-
-func decoratePluginFileAuths(ctx *SynthesisContext, fullPath string, metadata map[string]any, auths []*coreauth.Auth) ([]*coreauth.Auth, error) {
+	auths = compactPluginAuths(auths)
 	if len(auths) == 0 {
-		return nil, nil
-	}
-	// Invalid per-account rules must not drop an existing credential: keep the valid
-	// entries and warn. Write entry points (upload and PATCH) reject them before persisting.
-	perAccountExcluded, errExcluded := ExtractExcludedModelsFromMetadata(metadata)
-	if errExcluded != nil {
-		log.WithError(errExcluded).Warnf("ignoring invalid excluded models in auth file %s", filepath.Base(fullPath))
+		return nil, true, nil
 	}
 	filePortalHint := ""
 	for _, key := range []string{"oauth_provider", "portal"} {
@@ -218,13 +198,7 @@ func decoratePluginFileAuths(ctx *SynthesisContext, fullPath string, metadata ma
 		}
 	}
 	defaultID := fileRelativeAuthID(ctx.AuthDir, fullPath)
-	defaultFileName := filepath.Base(fullPath)
-	perAccountModelAliases := ExtractOAuthModelAliasesFromMetadata(metadata)
-	disabled, _ := metadata["disabled"].(bool)
 	for index, auth := range auths {
-		if auth == nil {
-			continue
-		}
 		auth.FileName = strings.TrimSpace(auth.FileName)
 		if auth.FileName == "" {
 			auth.FileName = defaultFileName
@@ -233,7 +207,9 @@ func decoratePluginFileAuths(ctx *SynthesisContext, fullPath string, metadata ma
 		if auth.ID == "" {
 			auth.ID = defaultID
 		}
-		coreauth.NormalizeCredentialMetadata(auth.Metadata)
+		if auth.Attributes == nil {
+			auth.Attributes = make(map[string]string)
+		}
 		if filePortalHint != "" {
 			hasPortalHint := false
 			for _, key := range []string{"oauth_provider", "portal"} {
@@ -247,9 +223,6 @@ func decoratePluginFileAuths(ctx *SynthesisContext, fullPath string, metadata ma
 				if auth.Metadata == nil {
 					auth.Metadata = make(map[string]any)
 				}
-				if auth.Attributes == nil {
-					auth.Attributes = make(map[string]string)
-				}
 				auth.Metadata["oauth_provider"] = filePortalHint
 				auth.Attributes["oauth_provider"] = filePortalHint
 				if setter, ok := auth.Storage.(interface{ SetMetadata(map[string]any) }); ok {
@@ -262,169 +235,54 @@ func decoratePluginFileAuths(ctx *SynthesisContext, fullPath string, metadata ma
 		}
 		auth.CreatedAt = ctx.Now
 		auth.UpdatedAt = ctx.Now
-		if auth.Attributes == nil {
-			auth.Attributes = make(map[string]string)
-		}
 		auth.Attributes[coreauth.AttributePath] = fullPath
 		auth.Attributes[coreauth.AttributeSource] = fullPath
 		auth.Attributes[coreauth.AttributeSourceBackend] = coreauth.AuthSourceFile
-		if disabled {
-			auth.Disabled = true
-			auth.Status = coreauth.StatusDisabled
-			if auth.Metadata == nil {
-				auth.Metadata = make(map[string]any)
-			}
-			auth.Metadata["disabled"] = true
+		if errWeight := sdkauth.ApplyOAuthFileMetadata(auth, metadata, true); errWeight != nil {
+			return nil, true, fmt.Errorf("invalid plugin auth weight in %s: %w", defaultFileName, errWeight)
 		}
-		if p, ok := metadata["proxy_url"].(string); ok && auth.ProxyURL == "" {
-			auth.ProxyURL = strings.TrimSpace(p)
-		}
-		if pref, ok := metadata["prefix"].(string); ok && auth.Prefix == "" {
-			auth.Prefix = strings.Trim(strings.TrimSpace(pref), "/")
-		}
-		if errWeight := coreauth.ApplyAuthWeightMetadata(auth, metadata); errWeight != nil {
-			return nil, fmt.Errorf("invalid plugin auth weight in %s: %w", filepath.Base(fullPath), errWeight)
-		}
-		coreauth.ApplyAuthPriorityMetadata(auth, metadata)
 		if _, inherited := auth.Attributes[coreauth.AttributeFilePriority]; inherited {
 			if setter, ok := auth.Storage.(interface{ SetMetadata(map[string]any) }); ok {
 				setter.SetMetadata(auth.Metadata)
 			}
 		}
-		if pluginAliases := coreauth.OAuthModelAliasesFromAttributes(auth.Attributes); len(pluginAliases) > 0 {
-			coreauth.SetPluginOAuthModelAliasesAttribute(auth, pluginAliases)
-		}
-		if len(perAccountModelAliases) > 0 {
-			coreauth.SetOAuthModelAliasesAttribute(auth, perAccountModelAliases)
-		}
-		applyVertexOpenAPISettingsAttribute(auth, metadata)
-		ApplyAuthExcludedModelsMeta(auth, perAccountExcluded, "oauth")
-		coreauth.ApplyCustomHeadersFromMetadata(auth)
-		applyFingerprintProfileAttribute(auth, metadata)
+		ApplyAuthExcludedModelsMeta(auth, excluded, coreauth.AuthKindOAuth)
+		auth.BindFileSnapshot(fullPath, data)
 	}
-	return auths, nil
+	return auths, true, nil
 }
 
-func synthesizeNativeFileAuths(ctx *SynthesisContext, fullPath string, metadata map[string]any, provider string) ([]*coreauth.Auth, error) {
-	if provider == "" || provider == "gemini-cli" {
-		return nil, nil
-	}
-	now := ctx.Now
+func synthesizeNativeFileAuths(ctx *SynthesisContext, fullPath string, data []byte, metadata map[string]any, excluded []string, provider string) ([]*coreauth.Auth, error) {
 	label := provider
 	if email, _ := metadata["email"].(string); email != "" {
 		label = email
 	}
-	// Use relative path under authDir as ID to stay consistent with the file-based token store.
-	id := fileRelativeAuthID(ctx.AuthDir, fullPath)
-
-	proxyURL := ""
-	if p, ok := metadata["proxy_url"].(string); ok {
-		proxyURL = p
-	}
-
-	prefix := ""
-	if rawPrefix, ok := metadata["prefix"].(string); ok {
-		trimmed := strings.TrimSpace(rawPrefix)
-		trimmed = strings.Trim(trimmed, "/")
-		if trimmed != "" && !strings.Contains(trimmed, "/") {
-			prefix = trimmed
-		}
-	}
-
-	disabled, _ := metadata["disabled"].(bool)
-	status := coreauth.StatusActive
-	if disabled {
-		status = coreauth.StatusDisabled
-	}
-
-	// Invalid per-account rules must not drop an existing credential: keep the valid
-	// entries and warn. Write entry points (upload and PATCH) reject them before persisting.
-	perAccountExcluded, errExcluded := ExtractExcludedModelsFromMetadata(metadata)
-	if errExcluded != nil {
-		log.WithError(errExcluded).Warnf("ignoring invalid excluded models in auth file %s", filepath.Base(fullPath))
-	}
-	perAccountModelAliases := ExtractOAuthModelAliasesFromMetadata(metadata)
-
 	a := &coreauth.Auth{
-		ID:       id,
+		ID:       fileRelativeAuthID(ctx.AuthDir, fullPath),
 		FileName: filepath.Base(fullPath),
 		Provider: provider,
 		Label:    label,
-		Prefix:   prefix,
-		Status:   status,
-		Disabled: disabled,
+		Status:   coreauth.StatusActive,
 		Attributes: map[string]string{
 			coreauth.AttributeSource:        fullPath,
 			coreauth.AttributePath:          fullPath,
 			coreauth.AttributeSourceBackend: coreauth.AuthSourceFile,
 		},
-		ProxyURL:  proxyURL,
 		Metadata:  metadata,
-		CreatedAt: now,
-		UpdatedAt: now,
+		CreatedAt: ctx.Now,
+		UpdatedAt: ctx.Now,
 	}
-	// Read priority from auth file.
-	coreauth.ApplyAuthPriorityMetadata(a, metadata)
-	if errWeight := coreauth.ApplyAuthWeightMetadata(a, metadata); errWeight != nil {
+	if errWeight := sdkauth.ApplyOAuthFileMetadata(a, metadata, false); errWeight != nil {
 		return nil, fmt.Errorf("invalid auth weight in %s: %w", filepath.Base(fullPath), errWeight)
 	}
-	// Read note from auth file.
-	if rawNote, ok := metadata["note"]; ok {
-		if note, isStr := rawNote.(string); isStr {
-			if trimmed := strings.TrimSpace(note); trimmed != "" {
-				a.Attributes["note"] = trimmed
-			}
-		}
+	authKind := coreauth.AuthKindOAuth
+	kind, _ := metadata[coreauth.AttributeAuthKind].(string)
+	switch strings.ToLower(strings.TrimSpace(kind)) {
+	case coreauth.AuthKindAPIKey, "api_key", "api-key":
+		authKind = coreauth.AuthKindAPIKey
 	}
-	coreauth.ApplyCustomHeadersFromMetadata(a)
-	coreauth.SetOAuthModelAliasesAttribute(a, perAccountModelAliases)
-	applyOpenAPIModelsAttribute(a, metadata)
-	applyVertexOpenAPISettingsAttribute(a, metadata)
-	authKind := resolveFileAuthKind(metadata)
-	ApplyAuthExcludedModelsMeta(a, perAccountExcluded, authKind)
-	applyFingerprintProfileAttribute(a, metadata)
-	// For Kimi auth files, preserve domain and base_url attributes.
-	if provider == "kimi" || provider == "kimi-ai" || provider == "kimi.ai" || provider == "kimi.com" {
-		if bu, ok := metadata["base_url"].(string); ok && strings.TrimSpace(bu) != "" {
-			a.Attributes["base_url"] = strings.TrimSpace(bu)
-		}
-		if dom, ok := metadata["domain"].(string); ok && strings.TrimSpace(dom) != "" {
-			a.Attributes["domain"] = strings.TrimSpace(dom)
-		}
-		resolvedDomain := kimiauth.ResolveKimiDomainFromAuth(a)
-		if a.Attributes["domain"] == "" {
-			a.Attributes["domain"] = resolvedDomain
-		} else {
-			a.Attributes["domain"] = kimiauth.NormalizeKimiDomain(a.Attributes["domain"])
-		}
-		if a.Attributes["base_url"] == "" {
-			a.Attributes["base_url"] = kimiauth.ResolveKimiAPIBaseURL(resolvedDomain)
-		}
-	}
-	// Explicit metadata wins over the JWT claim so user edits and imports land
-	// as written; "chatgpt_plan_type" stays supported for sub2api imports.
-	if provider == "codex" {
-		planType := ""
-		for _, key := range []string{"plan_type", "chatgpt_plan_type"} {
-			if value, ok := metadata[key].(string); ok {
-				planType = strings.TrimSpace(value)
-				if planType != "" {
-					break
-				}
-			}
-		}
-		if planType == "" {
-			if idTokenRaw, ok := metadata["id_token"].(string); ok && strings.TrimSpace(idTokenRaw) != "" {
-				planType = codex.DefaultPlanType
-				if claims, errParse := codex.ParseJWTToken(idTokenRaw); errParse == nil && claims != nil {
-					planType = claims.GetPlanType()
-				}
-			}
-		}
-		if planType != "" {
-			a.Attributes["plan_type"] = planType
-		}
-	}
+	ApplyAuthExcludedModelsMeta(a, excluded, authKind)
+	a.BindFileSnapshot(fullPath, data)
 	return []*coreauth.Auth{a}, nil
 }
 
@@ -513,217 +371,7 @@ func compactPluginAuths(auths []*coreauth.Auth) []*coreauth.Auth {
 	return out
 }
 
-// ExtractOAuthModelAliasesFromMetadata reads per-account model aliases from OAuth JSON metadata.
-// "model_aliases" is canonical; "model-aliases" remains a legacy alias.
-// Entries under "models" that specify both "name" and "alias" are also accepted.
-func ExtractOAuthModelAliasesFromMetadata(metadata map[string]any) []config.OAuthModelAlias {
-	if metadata == nil {
-		return nil
-	}
-	var combined []config.OAuthModelAlias
-	for _, key := range []string{"model_aliases", "model-aliases", "models"} {
-		raw, ok := metadata[key]
-		if !ok || raw == nil {
-			continue
-		}
-		data, errMarshal := json.Marshal(raw)
-		if errMarshal != nil {
-			continue
-		}
-		var items []json.RawMessage
-		if errUnmarshal := json.Unmarshal(data, &items); errUnmarshal != nil {
-			continue
-		}
-		for _, item := range items {
-			var alias config.OAuthModelAlias
-			if errUnmarshal := json.Unmarshal(item, &alias); errUnmarshal != nil {
-				continue
-			}
-			combined = append(combined, alias)
-		}
-	}
-	if len(combined) == 0 {
-		return nil
-	}
-	cfg := config.Config{
-		OAuthModelAlias: map[string][]config.OAuthModelAlias{
-			"auth": combined,
-		},
-	}
-	cfg.SanitizeOAuthModelAlias()
-	return cfg.OAuthModelAlias["auth"]
-}
-
-func applyVertexOpenAPISettingsAttribute(auth *coreauth.Auth, metadata map[string]any) {
-	if auth == nil || auth.Provider != "vertex" {
-		return
-	}
-	if auth.Attributes == nil {
-		auth.Attributes = make(map[string]string)
-	}
-	switch value := metadata["openapi"].(type) {
-	case bool:
-		auth.Attributes["openapi"] = strconv.FormatBool(value)
-	case string:
-		if parsed, errParse := strconv.ParseBool(strings.TrimSpace(strings.ToLower(value))); errParse == nil {
-			auth.Attributes["openapi"] = strconv.FormatBool(parsed)
-		}
-	}
-	for _, key := range []string{"openapi_location", "openapi-location"} {
-		if location, ok := metadata[key].(string); ok && strings.TrimSpace(location) != "" {
-			auth.Attributes["openapi_location"] = strings.TrimSpace(location)
-			break
-		}
-	}
-	var rules []config.OAuthModelAlias
-	seenAlias := make(map[string]struct{})
-	seenNameOnly := make(map[string]struct{})
-	for _, key := range []string{"model_aliases", "model-aliases", "models"} {
-		data, errMarshal := json.Marshal(metadata[key])
-		if errMarshal != nil {
-			continue
-		}
-		var items []json.RawMessage
-		if errUnmarshal := json.Unmarshal(data, &items); errUnmarshal != nil {
-			continue
-		}
-		for _, item := range items {
-			var rule config.OAuthModelAlias
-			if errUnmarshal := json.Unmarshal(item, &rule); errUnmarshal != nil {
-				continue
-			}
-			rule.Name = strings.TrimSpace(rule.Name)
-			rule.Alias = strings.TrimSpace(rule.Alias)
-			if rule.Name == "" {
-				continue
-			}
-			if rule.Alias != "" && !strings.EqualFold(rule.Name, rule.Alias) {
-				aliasKey := strings.ToLower(rule.Alias)
-				if _, exists := seenAlias[aliasKey]; exists {
-					continue
-				}
-				seenAlias[aliasKey] = struct{}{}
-			} else if rule.OpenAPI != nil {
-				nameKey := strings.ToLower(rule.Name)
-				if _, exists := seenNameOnly[nameKey]; exists {
-					continue
-				}
-				seenNameOnly[nameKey] = struct{}{}
-			} else {
-				continue
-			}
-			if rule.OpenAPI != nil {
-				rules = append(rules, rule)
-			}
-		}
-	}
-	if len(rules) > 0 {
-		if data, errMarshal := json.Marshal(rules); errMarshal == nil {
-			auth.Attributes["vertex_model_openapi"] = string(data)
-		}
-	}
-}
-
-func applyOpenAPIModelsAttribute(auth *coreauth.Auth, metadata map[string]any) {
-	if auth == nil || metadata == nil {
-		return
-	}
-	var names []string
-	seen := make(map[string]struct{})
-	add := func(raw string) {
-		trimmed := strings.TrimSpace(raw)
-		if trimmed == "" {
-			return
-		}
-		key := strings.ToLower(trimmed)
-		if _, exists := seen[key]; exists {
-			return
-		}
-		seen[key] = struct{}{}
-		names = append(names, trimmed)
-	}
-	for _, key := range []string{"openapi_models", "openapi-models", "models"} {
-		raw, ok := metadata[key]
-		if !ok || raw == nil {
-			continue
-		}
-		switch v := raw.(type) {
-		case string:
-			for _, part := range strings.Split(v, ",") {
-				add(part)
-			}
-		case []string:
-			for _, item := range v {
-				add(item)
-			}
-		case []any:
-			for _, item := range v {
-				switch elem := item.(type) {
-				case string:
-					add(elem)
-				case map[string]any:
-					if name, okName := elem["name"].(string); okName {
-						add(name)
-					}
-				}
-			}
-		}
-	}
-	if len(names) == 0 {
-		return
-	}
-	if auth.Attributes == nil {
-		auth.Attributes = make(map[string]string)
-	}
-	auth.Attributes["openapi_models"] = strings.Join(names, ",")
-}
-
-// ExtractExcludedModelsFromMetadata reads per-account excluded models from the OAuth JSON metadata.
-// "excluded_models" is canonical; "excluded-models" remains a legacy alias. The value must be a
-// string array; a single string is also accepted for older hand-written files and is split on
-// commas, because model IDs never contain commas. Any other type, or a non-string array element,
-// is an error. For non-string elements the valid string entries are still returned with the
-// error, so lenient readers can keep the usable rules while strict writers reject the value.
+// ExtractExcludedModelsFromMetadata preserves lenient parsing for existing management callers.
 func ExtractExcludedModelsFromMetadata(metadata map[string]any) ([]string, error) {
-	if metadata == nil {
-		return nil, nil
-	}
-	key := "excluded_models"
-	raw, ok := metadata[key]
-	if !ok {
-		key = "excluded-models"
-		raw, ok = metadata[key]
-	}
-	if !ok || raw == nil {
-		return nil, nil
-	}
-	var stringSlice []string
-	var errInvalid error
-	switch v := raw.(type) {
-	case string:
-		stringSlice = strings.Split(v, ",")
-	case []string:
-		stringSlice = v
-	case []interface{}:
-		stringSlice = make([]string, 0, len(v))
-		for index, item := range v {
-			s, okString := item.(string)
-			if !okString {
-				if errInvalid == nil {
-					errInvalid = fmt.Errorf("metadata %s[%d] must be a string, got %T", key, index, item)
-				}
-				continue
-			}
-			stringSlice = append(stringSlice, s)
-		}
-	default:
-		return nil, fmt.Errorf("metadata %s must be a string array, got %T", key, raw)
-	}
-	result := make([]string, 0, len(stringSlice))
-	for _, s := range stringSlice {
-		if trimmed := strings.TrimSpace(s); trimmed != "" {
-			result = append(result, trimmed)
-		}
-	}
-	return result, errInvalid
+	return sdkauth.ExtractExcludedModelsFromMetadata(metadata)
 }

@@ -409,6 +409,7 @@ func (cfg *Config) SanitizeXAIKeys() {
 	cfg.XAIKey = sanitizeCodexKeyEntries(cfg.XAIKey)
 	for i := range cfg.XAIKey {
 		cfg.XAIKey[i].AlphaSearch = false
+		cfg.XAIKey[i].HTTPToWebsockets = false
 	}
 }
 
@@ -440,6 +441,7 @@ func sanitizeMetaKeyEntries(entries []MetaKey) []MetaKey {
 		e.Headers = NormalizeHeaders(e.Headers)
 		e.ExcludedModels = NormalizeExcludedModels(e.ExcludedModels)
 		e.AlphaSearch = false
+		e.HTTPToWebsockets = false
 		out = append(out, e)
 	}
 	return out

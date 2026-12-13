@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	sdkAuth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 )
 
@@ -279,29 +280,14 @@ func sortAuthFileList(auths []*coreauth.Auth, order authFileSort) {
 		nameI := strings.ToLower(authFileListName(auths[i]))
 		nameJ := strings.ToLower(authFileListName(auths[j]))
 		if order != authFileSortAZ {
-			priorityI, _ := authFilePriority(auths[i])
-			priorityJ, _ := authFilePriority(auths[j])
+			priorityI, _ := sdkAuth.ReadCredentialPriority(auths[i])
+			priorityJ, _ := sdkAuth.ReadCredentialPriority(auths[j])
 			if priorityI != priorityJ {
 				return priorityI > priorityJ
 			}
 		}
 		return nameI < nameJ
 	})
-}
-
-func authFilePriority(auth *coreauth.Auth) (int, bool) {
-	if auth == nil {
-		return 0, false
-	}
-	if raw := strings.TrimSpace(authAttribute(auth, "priority")); raw != "" {
-		if priority, errParse := strconv.Atoi(raw); errParse == nil {
-			return priority, true
-		}
-	}
-	if auth.Metadata == nil {
-		return 0, false
-	}
-	return authFileIntValue(auth.Metadata["priority"])
 }
 
 func (h *Handler) writeFullAuthFileList(c *gin.Context, auths []*coreauth.Auth, quota authFileQuotaContext, observedAt time.Time, cooldownsKnown bool) {

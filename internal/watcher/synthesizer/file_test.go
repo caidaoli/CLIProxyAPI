@@ -1176,10 +1176,21 @@ func TestSynthesizeAuthFile_CodexPlanType(t *testing.T) {
 		{
 			name: "explicit plan_type in metadata",
 			fileJSON: map[string]any{
-				"type":      "codex",
-				"plan_type": "pro",
+				"type":              "codex",
+				"plan_type":         "pro",
+				"chatgpt_plan_type": "k12",
+				"id_token":          makeTestCodexJWT("team"),
 			},
 			wantPlan: "pro",
+		},
+		{
+			name: "legacy chatgpt_plan_type precedes id_token",
+			fileJSON: map[string]any{
+				"type":              "codex",
+				"chatgpt_plan_type": " k12 ",
+				"id_token":          makeTestCodexJWT("team"),
+			},
+			wantPlan: "k12",
 		},
 		{
 			name: "id_token with plan_type",
