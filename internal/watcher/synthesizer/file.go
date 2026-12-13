@@ -246,7 +246,8 @@ func synthesizePluginFileAuths(ctx *SynthesisContext, fullPath string, data []by
 				setter.SetMetadata(auth.Metadata)
 			}
 		}
-		ApplyAuthExcludedModelsMeta(auth, excluded, coreauth.AuthKindOAuth)
+		coreauth.InheritFileAuthKind(auth, metadata)
+		ApplyAuthExcludedModelsMeta(auth, excluded, coreauth.ResolveFileAuthKind(auth))
 		auth.BindFileSnapshot(fullPath, data)
 	}
 	return auths, true, nil
@@ -275,13 +276,7 @@ func synthesizeNativeFileAuths(ctx *SynthesisContext, fullPath string, data []by
 	if errWeight := sdkauth.ApplyOAuthFileMetadata(a, metadata, false); errWeight != nil {
 		return nil, fmt.Errorf("invalid auth weight in %s: %w", filepath.Base(fullPath), errWeight)
 	}
-	authKind := coreauth.AuthKindOAuth
-	kind, _ := metadata[coreauth.AttributeAuthKind].(string)
-	switch strings.ToLower(strings.TrimSpace(kind)) {
-	case coreauth.AuthKindAPIKey, "api_key", "api-key":
-		authKind = coreauth.AuthKindAPIKey
-	}
-	ApplyAuthExcludedModelsMeta(a, excluded, authKind)
+	ApplyAuthExcludedModelsMeta(a, excluded, coreauth.ResolveFileAuthKind(a))
 	a.BindFileSnapshot(fullPath, data)
 	return []*coreauth.Auth{a}, nil
 }
