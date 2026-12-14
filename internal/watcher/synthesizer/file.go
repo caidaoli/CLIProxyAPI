@@ -254,10 +254,7 @@ func synthesizePluginFileAuths(ctx *SynthesisContext, fullPath string, data []by
 }
 
 func synthesizeNativeFileAuths(ctx *SynthesisContext, fullPath string, data []byte, metadata map[string]any, excluded []string, provider string) ([]*coreauth.Auth, error) {
-	label := provider
-	if email, _ := metadata["email"].(string); email != "" {
-		label = email
-	}
+	provider, label := sdkauth.OAuthFileIdentity(provider, metadata)
 	a := &coreauth.Auth{
 		ID:       fileRelativeAuthID(ctx.AuthDir, fullPath),
 		FileName: filepath.Base(fullPath),
