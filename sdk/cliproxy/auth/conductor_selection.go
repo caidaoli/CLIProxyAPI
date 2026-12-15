@@ -2720,6 +2720,7 @@ func (m *Manager) pickNextLegacy(ctx context.Context, provider, model string, op
 	registryRef := registry.GetGlobalRegistry()
 	_, retryAware := selector.(retryAwareSelector)
 	targetKey := canonicalSchedulingProvider(provider)
+	retryAware = retryAware && targetKey != "antigravity" && targetKey != "claude"
 	affinitySelector, hasAffinity := selector.(*SessionAffinitySelector)
 	trackTransientAffinity := hasAffinity && affinitySelector != nil && (affinitySelector.rebindOnQuotaOnly || affinitySelector.rebindNeverForModel(model))
 	_, weighted := selector.(*WeightedRoundRobinSelector)
@@ -2859,7 +2860,7 @@ func (m *Manager) pickNextLegacy(ctx context.Context, provider, model string, op
 		if accountingAuths != nil {
 			selectorCtx = context.WithValue(selectorCtx, weightedAccountingPoolKey{}, accountingAuths)
 		}
-		if _, sessionAffinity := selector.(*SessionAffinitySelector); sessionAffinity && len(tried) == 0 {
+		if hasAffinity && (!retryAware || len(tried) == 0) {
 			selected, errPick = selector.Pick(selectorCtx, provider, selectionArgForSelector(selector, model), opts, available)
 		} else {
 			selected, errPick = pickSelectorWithRetry(selectorCtx, selector, provider, selectionArgForSelector(selector, model), opts, available, selectable)
@@ -3250,6 +3251,7 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
 	}
 	registryRef := registry.GetGlobalRegistry()
 	_, retryAware := selector.(retryAwareSelector)
+	hasClaudeOrAntigravityCandidate := false
 	affinitySelector, hasAffinity := selector.(*SessionAffinitySelector)
 	trackTransientAffinity := hasAffinity && affinitySelector != nil && (affinitySelector.rebindOnQuotaOnly || affinitySelector.rebindNeverForModel(model))
 	_, weighted := selector.(*WeightedRoundRobinSelector)
@@ -3302,7 +3304,14 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
 		if !retryAware && used {
 			continue
 		}
+		if providerKey == "antigravity" || providerKey == "claude" {
+			hasClaudeOrAntigravityCandidate = true
+		}
 		candidates = append(candidates, candidate)
+	}
+	if retryAware && hasClaudeOrAntigravityCandidate {
+		retryAware = false
+		candidates = filterUntriedAuths(candidates, tried)
 	}
 	canInspectUnavailableAffinity := hasAffinity && affinitySelector != nil && (affinitySelector.rebindNeverForModel(model) || isAntigravityKeepalive) && (pluginScheduler == nil || isAntigravityKeepalive)
 	if len(candidates) == 0 && !canInspectUnavailableAffinity {
@@ -3417,7 +3426,7 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
 				selectorCtx = context.WithValue(selectorCtx, weightedTransportProviderKey{}, singleProvider)
 			}
 		}
-		if _, sessionAffinity := selector.(*SessionAffinitySelector); sessionAffinity && len(tried) == 0 {
+		if hasAffinity && (!retryAware || len(tried) == 0) {
 			selected, errPick = selector.Pick(selectorCtx, "mixed", selectionArgForSelector(selector, model), opts, available)
 		} else {
 			selected, errPick = pickSelectorWithRetry(selectorCtx, selector, "mixed", selectionArgForSelector(selector, model), opts, available, selectable)

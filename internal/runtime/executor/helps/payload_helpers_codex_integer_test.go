@@ -67,50 +67,29 @@ func TestApplyPayloadConfigWithRequestForExecutorDoc_CopilotDoesNotEnableCodexIm
 	}
 }
 
-func TestApplyPayloadConfigWithRequestForExecutorDoc_CopilotModelRewriteReconcilesCodexIntegerNormalization(t *testing.T) {
+func TestApplyPayloadConfigWithRequestForExecutorDoc_CopilotModelRewriteDefersCodexIntegerNormalization(t *testing.T) {
 	headers := http.Header{"User-Agent": {"codex_cli_rs/0.171.0"}}
 	baseDoc := `{"model":"gpt-6-astra","tools":[{"type":"function","name":"exec_command","parameters":{"type":"object","properties":{"yield_time_ms":{"type":"number"}}}}]}`
 
-	t.Run("unmatched model rewrite leaves normalized schema visible to other rules", func(t *testing.T) {
-		const typePath = "tools.0.parameters.properties.yield_time_ms.type"
-		integerSchema := config.PayloadModelRule{
-			Name:  "mai-code-2",
-			Match: []map[string]any{{typePath: "integer"}},
-		}
+	t.Run("unmatched conditional model rule still normalizes mai-code-2", func(t *testing.T) {
 		cfg := &config.Config{
 			Payload: config.PayloadConfig{
-				Default: []config.PayloadRule{{
-					Models: []config.PayloadModelRule{integerSchema},
-					Params: map[string]any{"max_output_tokens": 128},
+				Override: []config.PayloadRule{{
+					Models: []config.PayloadModelRule{{
+						Name:  "mai-code-2",
+						Match: []map[string]any{{"trigger": true}},
+					}},
+					Params: map[string]any{"model": "gpt-6-astra"},
 				}},
-				Override: []config.PayloadRule{
-					{
-						Models: []config.PayloadModelRule{{
-							Name:  "mai-code-2",
-							Match: []map[string]any{{"trigger": true}},
-						}},
-						Params: map[string]any{"model": "gpt-6-astra"},
-					},
-					{
-						Models: []config.PayloadModelRule{integerSchema},
-						Params: map[string]any{"parallel_tool_calls": false},
-					},
-				},
 			},
 		}
-		doc := ojson.NewDocString(`{"model":"mai-code-2","parallel_tool_calls":true,"tools":[{"type":"function","name":"exec_command","parameters":{"type":"object","properties":{"yield_time_ms":{"type":"number"}}}}]}`)
+		doc := ojson.NewDocString(`{"model":"mai-code-2","tools":[{"type":"function","name":"exec_command","parameters":{"type":"object","properties":{"yield_time_ms":{"type":"number"}}}}]}`)
 		ApplyPayloadConfigWithRequestForExecutorDoc(cfg, copilot.Provider, "mai-code-2", sdktranslator.FormatOpenAIResponse.String(), sdktranslator.FormatOpenAIResponse.String(), "", doc, nil, "mai-code-2", "/v1/responses", headers)
 		if got := doc.Get("model").String(); got != "mai-code-2" {
 			t.Fatalf("model = %q, want mai-code-2", got)
 		}
-		if got := doc.Get(typePath).String(); got != "integer" {
+		if got := doc.Get("tools.0.parameters.properties.yield_time_ms.type").String(); got != "integer" {
 			t.Fatalf("yield_time_ms.type = %q, want integer; doc=%s", got, doc.String())
-		}
-		if got := doc.Get("max_output_tokens").Int(); got != 128 {
-			t.Errorf("max_output_tokens = %d, want 128; doc=%s", got, doc.String())
-		}
-		if got := doc.Get("parallel_tool_calls").Type; got != ojson.False {
-			t.Errorf("parallel_tool_calls = %v, want false; doc=%s", got, doc.String())
 		}
 	})
 

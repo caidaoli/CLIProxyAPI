@@ -97,11 +97,9 @@ const CodexTokenEndpoint = codexauth.TokenURL
 
 // ApplyCodexPlan projects stored subscription metadata, including legacy ID-token-only records.
 func ApplyCodexPlan(metadata map[string]any, attrs map[string]string) {
-	for _, key := range []string{"plan_type", "chatgpt_plan_type"} {
-		if plan := grantString(metadata, key); plan != "" {
-			attrs["plan_type"] = plan
-			return
-		}
+	if plan, _ := metadata["plan_type"].(string); strings.TrimSpace(plan) != "" {
+		attrs["plan_type"] = strings.TrimSpace(plan)
+		return
 	}
 	id, _ := metadata["id_token"].(string)
 	if strings.TrimSpace(id) == "" {

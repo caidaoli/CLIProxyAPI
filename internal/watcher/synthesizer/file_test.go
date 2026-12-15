@@ -1184,13 +1184,13 @@ func TestSynthesizeAuthFile_CodexPlanType(t *testing.T) {
 			wantPlan: "pro",
 		},
 		{
-			name: "legacy chatgpt_plan_type precedes id_token",
+			name: "id_token takes precedence over legacy chatgpt_plan_type",
 			fileJSON: map[string]any{
 				"type":              "codex",
 				"chatgpt_plan_type": " k12 ",
 				"id_token":          makeTestCodexJWT("team"),
 			},
-			wantPlan: "k12",
+			wantPlan: "team",
 		},
 		{
 			name: "id_token with plan_type",

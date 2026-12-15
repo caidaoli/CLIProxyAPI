@@ -2,7 +2,6 @@ package helps
 
 import (
 	"context"
-	cryptotls "crypto/tls"
 	"crypto/x509"
 	"errors"
 	"fmt"
@@ -25,516 +24,11 @@ import (
 	"golang.org/x/net/proxy"
 )
 
-const (
-	// defaultUtlsH2MaxConnsPerHost is the per-host HTTP/2 connection pool size for
-	// protected hosts. One conn caps out around the peer SETTINGS max concurrent
-	// streams (~100); multiple conns are required for higher fan-out.
-	defaultUtlsH2MaxConnsPerHost = 8
-
-	// HTTP/1.1 pool defaults for the protected-host fallback path. Go's zero-value
-	// MaxIdleConnsPerHost resolves to only 2, which thrashes TLS under concurrency.
-	defaultUtlsHTTP11MaxIdleConns        = 256
-	defaultUtlsHTTP11MaxIdleConnsPerHost = 64
-	defaultUtlsHTTP11MaxConnsPerHost     = 128
-	defaultUtlsHTTP11IdleConnTimeout     = 90 * time.Second
-	// Go 1.27's net/http HTTP/2 adapter reports this initial limit until the
-	// peer's SETTINGS frame is observed.
-	initialUtlsH2MaxConcurrentStreams = 100
-)
-
-// utlsH2HostPool holds the live HTTP/2 client conns for a single host.
-type utlsH2HostPool struct {
-	conns   []*http2.ClientConn
-	dialing int
-	cond    *sync.Cond
-	active  map[*http2.ClientConn]int
-}
-
 // utlsRoundTripper implements http.RoundTripper using a Chrome fingerprint for
-// providers that require browser-like TLS. The HTTP version follows ALPN.
-//
-// HTTP/2 connections are pooled per host up to maxConnsPerHost. When every live conn is
-// at its stream limit, RoundTrip still reuses a busy conn (http2 waits for a
-// stream slot) instead of unbounded dial storms.
+// providers that require browser-like TLS. The HTTP version follows ALPN. Each
+// request gets a dedicated connection that is closed with the response body.
 type utlsRoundTripper struct {
-	mu              sync.Mutex
-	pools           map[string]*utlsH2HostPool
-	dialer          proxy.Dialer
-	maxConnsPerHost int
-	// newClientConn optionally overrides createConnection (tests only).
-	newClientConn func(host, addr string) (*http2.ClientConn, error)
-}
-
-func newUtlsRoundTripper(proxyURL string) *utlsRoundTripper {
-	var dialer proxy.Dialer = proxy.Direct
-	if proxyURL != "" {
-		proxyDialer, mode, errBuild := proxyutil.BuildDialer(proxyURL)
-		if errBuild != nil {
-			log.Errorf("utls: failed to configure proxy dialer for %q: %v", proxyutil.Redact(proxyURL), errBuild)
-		} else if mode != proxyutil.ModeInherit && proxyDialer != nil {
-			dialer = proxyDialer
-		}
-	}
-	return &utlsRoundTripper{
-		pools:           make(map[string]*utlsH2HostPool),
-		dialer:          dialer,
-		maxConnsPerHost: defaultUtlsH2MaxConnsPerHost,
-	}
-}
-
-func (t *utlsRoundTripper) hostPool(host string) *utlsH2HostPool {
-	pool, ok := t.pools[host]
-	if ok {
-		return pool
-	}
-	pool = &utlsH2HostPool{}
-	pool.cond = sync.NewCond(&t.mu)
-	pool.active = make(map[*http2.ClientConn]int)
-	t.pools[host] = pool
-	return pool
-}
-
-func (t *utlsRoundTripper) maxConns() int {
-	if t == nil || t.maxConnsPerHost <= 0 {
-		return defaultUtlsH2MaxConnsPerHost
-	}
-	return t.maxConnsPerHost
-}
-
-// pruneClosedConns drops closed/closing conns under t.mu. A closing HTTP/2
-// connection may still have live streams, so removing it from the pool must not
-// force-close it.
-func (t *utlsRoundTripper) pruneClosedConns(pool *utlsH2HostPool) {
-	if pool == nil || len(pool.conns) == 0 {
-		return
-	}
-	kept := pool.conns[:0]
-	for _, conn := range pool.conns {
-		if conn == nil {
-			continue
-		}
-		state := conn.State()
-		if state.Closed || state.Closing {
-			continue
-		}
-		kept = append(kept, conn)
-	}
-	pool.conns = kept
-}
-
-func utlsH2ConnLoad(state http2.ClientConnState) int {
-	return state.StreamsActive + state.StreamsReserved + state.StreamsPending
-}
-
-// pickReadyConn reserves and returns a conn with an immediately available
-// stream slot, if any.
-func (t *utlsRoundTripper) pickReadyConn(pool *utlsH2HostPool) *http2.ClientConn {
-	t.pruneClosedConns(pool)
-	for i := 0; i < len(pool.conns); {
-		conn := pool.conns[i]
-		state := conn.State()
-		load := utlsH2ConnLoad(state)
-		if localLoad := pool.active[conn]; localLoad > load {
-			// ClientConn state updates are asynchronous in Go 1.27. Do not
-			// reuse a connection while a locally-tracked request is not visible
-			// in that snapshot yet.
-			i++
-			continue
-		}
-		if pool.active[conn] > 0 && state.MaxConcurrentStreams == initialUtlsH2MaxConcurrentStreams && state.StreamsActive > 0 && state.StreamsReserved == 0 {
-			// The adapter may still be reporting its optimistic initial limit.
-			// Open another pooled connection rather than risking a peer-side
-			// REFUSED_STREAM before SETTINGS has propagated locally.
-			i++
-			continue
-		}
-		if state.MaxConcurrentStreams == 0 && load > 0 {
-			i++
-			continue
-		}
-		if state.MaxConcurrentStreams != 0 && uint64(load) >= uint64(state.MaxConcurrentStreams) {
-			i++
-			continue
-		}
-		if conn.ReserveNewRequest() {
-			return conn
-		}
-		pool.conns = append(pool.conns[:i], pool.conns[i+1:]...)
-	}
-	return nil
-}
-
-// pickAnyOpenConn reserves the least-loaded open conn. Client connections use
-// StrictMaxConcurrentStreams, so RoundTrip waits for a stream slot when the pool
-// is at capacity instead of failing or opening unbounded connections. A busy
-// connection whose peer SETTINGS have not arrived yet is excluded: its local
-// stream limit is still effectively infinite, while the peer may already reject
-// requests above its advertised limit.
-func (t *utlsRoundTripper) pickAnyOpenConn(pool *utlsH2HostPool) (*http2.ClientConn, bool) {
-	t.pruneClosedConns(pool)
-	bestIndex := -1
-	bestLoad := 0
-	for i, conn := range pool.conns {
-		state := conn.State()
-		load := utlsH2ConnLoad(state)
-		if localLoad := pool.active[conn]; localLoad > load {
-			load = localLoad
-		}
-		if state.MaxConcurrentStreams == 0 && load > 0 {
-			continue
-		}
-		if bestIndex < 0 || load < bestLoad {
-			bestIndex = i
-			bestLoad = load
-		}
-	}
-	if bestIndex < 0 {
-		return nil, false
-	}
-	best := pool.conns[bestIndex]
-	if best.ReserveNewRequest() {
-		return best, true
-	}
-	// The Go 1.27 HTTP/2 adapter rejects reservations at the peer's stream
-	// limit, but its RoundTrip method still queues the request correctly. Keep
-	// a live saturated connection in that case and let RoundTrip do the wait.
-	state := best.State()
-	if !state.Closed && !state.Closing {
-		return best, false
-	}
-	pool.conns = append(pool.conns[:bestIndex], pool.conns[bestIndex+1:]...)
-	return nil, false
-}
-
-func (t *utlsRoundTripper) trackConnRequest(pool *utlsH2HostPool, conn *http2.ClientConn) {
-	if pool == nil || conn == nil {
-		return
-	}
-	if pool.active == nil {
-		pool.active = make(map[*http2.ClientConn]int)
-	}
-	pool.active[conn]++
-}
-
-func (t *utlsRoundTripper) releaseConnRequest(host string, conn *http2.ClientConn) {
-	if t == nil || conn == nil {
-		return
-	}
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	pool := t.pools[host]
-	if pool == nil || pool.active == nil {
-		return
-	}
-	if count := pool.active[conn]; count > 1 {
-		pool.active[conn] = count - 1
-	} else {
-		delete(pool.active, conn)
-	}
-	pool.cond.Broadcast()
-}
-
-func (t *utlsRoundTripper) removeConnIfUnusable(host string, target *http2.ClientConn) {
-	if t == nil || target == nil {
-		return
-	}
-	state := target.State()
-	if !state.Closed && !state.Closing {
-		return
-	}
-
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	pool, ok := t.pools[host]
-	if !ok || pool == nil {
-		return
-	}
-	for i, conn := range pool.conns {
-		if conn != target {
-			continue
-		}
-		pool.conns = append(pool.conns[:i], pool.conns[i+1:]...)
-		break
-	}
-	pool.cond.Broadcast()
-}
-
-// waitForPoolChange waits on pool.cond while still allowing request cancellation.
-// HTTP/2 SETTINGS updates are internal to ClientConn and do not broadcast this
-// condition, so a short timer also wakes the caller to re-check connection state.
-// The caller must hold t.mu. context.AfterFunc broadcasts under the same lock, so
-// cancellation cannot race between checking the context and entering Cond.Wait.
-func (t *utlsRoundTripper) waitForPoolChange(ctx context.Context, pool *utlsH2HostPool) error {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	statePoll := time.AfterFunc(10*time.Millisecond, func() {
-		t.mu.Lock()
-		pool.cond.Broadcast()
-		t.mu.Unlock()
-	})
-	stopBroadcast := context.AfterFunc(ctx, func() {
-		t.mu.Lock()
-		pool.cond.Broadcast()
-		t.mu.Unlock()
-	})
-	pool.cond.Wait()
-	statePoll.Stop()
-	stopBroadcast()
-	return ctx.Err()
-}
-
-func (t *utlsRoundTripper) getOrCreateConnection(ctx context.Context, host, addr string) (*http2.ClientConn, *tls.UConn, bool, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	maxConns := t.maxConns()
-
-	t.mu.Lock()
-	defer t.mu.Unlock()
-
-	for {
-		if errCtx := ctx.Err(); errCtx != nil {
-			return nil, nil, false, errCtx
-		}
-		pool := t.hostPool(host)
-		if conn := t.pickReadyConn(pool); conn != nil {
-			t.trackConnRequest(pool, conn)
-			return conn, nil, true, nil
-		}
-
-		if len(pool.conns)+pool.dialing < maxConns {
-			pool.dialing++
-			t.mu.Unlock()
-			conn, tlsConn, err := t.createConnection(ctx, host, addr)
-			t.mu.Lock()
-			pool.dialing--
-			if err != nil {
-				pool.cond.Broadcast()
-				if ready := t.pickReadyConn(pool); ready != nil {
-					t.trackConnRequest(pool, ready)
-					return ready, nil, true, nil
-				}
-				if open, reserved := t.pickAnyOpenConn(pool); open != nil {
-					t.trackConnRequest(pool, open)
-					return open, nil, reserved, nil
-				}
-				if pool.dialing > 0 {
-					if errWait := t.waitForPoolChange(ctx, pool); errWait != nil {
-						return nil, nil, false, errWait
-					}
-					continue
-				}
-				return nil, nil, false, err
-			}
-			if tlsConn != nil {
-				pool.cond.Broadcast()
-				if errCtx := ctx.Err(); errCtx != nil {
-					_ = tlsConn.Close()
-					return nil, nil, false, errCtx
-				}
-				return nil, tlsConn, false, nil
-			}
-			if errCtx := ctx.Err(); errCtx != nil {
-				_ = conn.Close()
-				pool.cond.Broadcast()
-				return nil, nil, false, errCtx
-			}
-			reserved := conn.ReserveNewRequest()
-			if !reserved {
-				// A just-created connection may not have received peer SETTINGS yet,
-				// so the Go 1.27 adapter can temporarily reject Reserve even though
-				// RoundTrip can use the live connection. Keep it pooled and let the
-				// request path wait for a real stream slot.
-				state := conn.State()
-				if state.Closed || state.Closing {
-					_ = conn.Close()
-					pool.cond.Broadcast()
-					return nil, nil, false, fmt.Errorf("utls HTTP/2: new connection unavailable for host %s", host)
-				}
-			}
-			pool.conns = append(pool.conns, conn)
-			t.trackConnRequest(pool, conn)
-			pool.cond.Broadcast()
-			return conn, nil, reserved, nil
-		}
-
-		// At capacity, reuse an open conn first. Strict HTTP/2 flow control waits
-		// there with the request context instead of blocking on an unrelated dial.
-		if conn, reserved := t.pickAnyOpenConn(pool); conn != nil {
-			t.trackConnRequest(pool, conn)
-			return conn, nil, reserved, nil
-		}
-		if pool.dialing > 0 || len(pool.conns) > 0 {
-			if errWait := t.waitForPoolChange(ctx, pool); errWait != nil {
-				return nil, nil, false, errWait
-			}
-			continue
-		}
-		return nil, nil, false, fmt.Errorf("utls HTTP/2: no connection available for host %s", host)
-	}
-}
-
-// waitForConnSlot waits for an unreserved connection selected at the pool's
-// stream limit. This is needed with Go 1.27's net/http-backed HTTP/2 adapter:
-// its RoundTrip does not reliably queue a request after Reserve rejects it.
-func (t *utlsRoundTripper) waitForConnSlot(ctx context.Context, conn *http2.ClientConn) error {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	for {
-		state := conn.State()
-		if state.Closed || state.Closing {
-			return fmt.Errorf("utls HTTP/2: connection closed while waiting for a stream slot")
-		}
-		load := utlsH2ConnLoad(state)
-		if load == 0 || (state.MaxConcurrentStreams != 0 && uint64(load) < uint64(state.MaxConcurrentStreams)) {
-			return nil
-		}
-		timer := time.NewTimer(10 * time.Millisecond)
-		select {
-		case <-timer.C:
-		case <-ctx.Done():
-			if !timer.Stop() {
-				<-timer.C
-			}
-			return ctx.Err()
-		}
-	}
-}
-
-func (t *utlsRoundTripper) createConnection(ctx context.Context, host, addr string) (*http2.ClientConn, *tls.UConn, error) {
-	if t != nil && t.newClientConn != nil {
-		conn, err := t.newClientConn(host, addr)
-		return conn, nil, err
-	}
-
-	contextDialer, ok := t.dialer.(proxy.ContextDialer)
-	if !ok {
-		return nil, nil, fmt.Errorf("utls: dialer does not support context cancellation")
-	}
-	conn, errDial := contextDialer.DialContext(ctx, "tcp", addr)
-	if errDial != nil {
-		return nil, nil, fmt.Errorf("utls: dial upstream: %w", errDial)
-	}
-
-	tlsConfig := &tls.Config{ServerName: host}
-	spec, errSpec := chromeClientHelloSpecWithALPN([]string{"h2", "http/1.1"}, false)
-	if errSpec != nil {
-		if errClose := conn.Close(); errClose != nil {
-			log.Errorf("utls HTTP/2 connection close after ClientHello spec error: %v", errClose)
-		}
-		return nil, nil, errSpec
-	}
-	tlsConn := tls.UClient(conn, tlsConfig, tls.HelloCustom)
-	if errApply := tlsConn.ApplyPreset(&spec); errApply != nil {
-		if errClose := conn.Close(); errClose != nil {
-			log.Errorf("utls HTTP/2 connection close after ClientHello preset error: %v", errClose)
-		}
-		return nil, nil, errApply
-	}
-
-	handshakeCtx, cancelHandshake := handshakeContext(ctx)
-	defer cancelHandshake()
-	if errHandshake := tlsConn.HandshakeContext(handshakeCtx); errHandshake != nil {
-		errHandshake = classifyHandshakeError(ctx, handshakeCtx, errHandshake)
-		if errors.Is(errHandshake, context.Canceled) || errors.Is(errHandshake, context.DeadlineExceeded) {
-			return nil, nil, fmt.Errorf("utls: TLS handshake: %w", errHandshake)
-		}
-		if errClose := conn.Close(); errClose != nil {
-			return nil, nil, fmt.Errorf("utls: TLS handshake: %w; close connection: %v", errHandshake, errClose)
-		}
-		return nil, nil, fmt.Errorf("utls: TLS handshake: %w", errHandshake)
-	}
-	switch negotiated := tlsConn.ConnectionState().NegotiatedProtocol; negotiated {
-	case "", "http/1.1":
-		return nil, tlsConn, nil
-	case "h2":
-	default:
-		if errClose := tlsConn.Close(); errClose != nil {
-			log.Errorf("utls connection close after ALPN mismatch: %v", errClose)
-		}
-		return nil, nil, fmt.Errorf("utls: unsupported negotiated protocol %q", negotiated)
-	}
-
-	tr := &http2.Transport{StrictMaxConcurrentStreams: true}
-	h2Conn, errClientConn := tr.NewClientConn(tlsConn)
-	if errClientConn != nil {
-		if errClose := tlsConn.Close(); errClose != nil {
-			return nil, nil, fmt.Errorf("utls: initialize HTTP/2 connection: %w; close TLS connection: %v", errClientConn, errClose)
-		}
-		return nil, nil, fmt.Errorf("utls: initialize HTTP/2 connection: %w", errClientConn)
-	}
-
-	return h2Conn, nil, nil
-}
-
-func (t *utlsRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
-	hostname := req.URL.Hostname()
-	port := req.URL.Port()
-	if port == "" {
-		port = "443"
-	}
-	addr := net.JoinHostPort(hostname, port)
-
-	h2Conn, tlsConn, reserved, err := t.getOrCreateConnection(req.Context(), hostname, addr)
-	if err != nil {
-		return nil, err
-	}
-	if tlsConn != nil {
-		return roundTripUtlsConnection(req, tlsConn)
-	}
-	if !reserved {
-		if errWait := t.waitForConnSlot(req.Context(), h2Conn); errWait != nil {
-			t.releaseConnRequest(hostname, h2Conn)
-			t.removeConnIfUnusable(hostname, h2Conn)
-			return nil, errWait
-		}
-	}
-	var resp *http.Response
-	for retry := 0; ; retry++ {
-		resp, err = h2Conn.RoundTrip(req)
-		if err == nil {
-			break
-		}
-		var streamErr http2.StreamError
-		if retry > 0 || !errors.As(err, &streamErr) || streamErr.Code != http2.ErrCodeRefusedStream {
-			break
-		}
-		retryReq, ok := cloneRequestForRetry(req)
-		if !ok {
-			break
-		}
-		if errWait := t.waitForConnSlot(req.Context(), h2Conn); errWait != nil {
-			err = errWait
-			break
-		}
-		req = retryReq
-	}
-	if err != nil {
-		t.releaseConnRequest(hostname, h2Conn)
-		t.removeConnIfUnusable(hostname, h2Conn)
-		return nil, err
-	}
-	if resp == nil {
-		t.releaseConnRequest(hostname, h2Conn)
-		t.removeConnIfUnusable(hostname, h2Conn)
-		return nil, fmt.Errorf("utls: upstream returned an empty response")
-	}
-	if resp.Body == nil {
-		resp.Body = http.NoBody
-		t.releaseConnRequest(hostname, h2Conn)
-	} else if resp.Body == http.NoBody {
-		t.releaseConnRequest(hostname, h2Conn)
-	} else {
-		resp.Body = &utlsTrackedResponseBody{
-			ReadCloser: resp.Body,
-			release: func() {
-				t.releaseConnRequest(hostname, h2Conn)
-			},
-		}
-	}
-	return resp, nil
+	dialer proxy.Dialer
 }
 
 type closeConnectionBody struct {
@@ -560,6 +54,63 @@ func (b *closeConnectionBody) Close() error {
 		b.err = errors.Join(errBody, errConnection)
 	})
 	return b.err
+}
+
+func newUtlsRoundTripper(proxyURL string) *utlsRoundTripper {
+	var dialer proxy.Dialer = proxy.Direct
+	if proxyURL != "" {
+		proxyDialer, mode, errBuild := proxyutil.BuildDialer(proxyURL)
+		if errBuild != nil {
+			log.Errorf("utls: failed to configure proxy dialer for %q: %v", proxyutil.Redact(proxyURL), errBuild)
+		} else if mode != proxyutil.ModeInherit && proxyDialer != nil {
+			dialer = proxyDialer
+		}
+	}
+	return &utlsRoundTripper{dialer: dialer}
+}
+
+func (t *utlsRoundTripper) createConnection(ctx context.Context, host, addr string) (*tls.UConn, error) {
+	contextDialer, ok := t.dialer.(proxy.ContextDialer)
+	if !ok {
+		return nil, fmt.Errorf("utls: dialer does not support context cancellation")
+	}
+	conn, errDial := contextDialer.DialContext(ctx, "tcp", addr)
+	if errDial != nil {
+		return nil, fmt.Errorf("utls: dial upstream: %w", errDial)
+	}
+
+	tlsConfig := &tls.Config{ServerName: host}
+	tlsConn := tls.UClient(conn, tlsConfig, tls.HelloChrome_Auto)
+
+	handshakeCtx, cancelHandshake := handshakeContext(ctx)
+	defer cancelHandshake()
+	if errHandshake := tlsConn.HandshakeContext(handshakeCtx); errHandshake != nil {
+		errHandshake = classifyHandshakeError(ctx, handshakeCtx, errHandshake)
+		if errors.Is(errHandshake, context.Canceled) || errors.Is(errHandshake, context.DeadlineExceeded) {
+			return nil, fmt.Errorf("utls: TLS handshake: %w", errHandshake)
+		}
+		if errClose := conn.Close(); errClose != nil {
+			return nil, fmt.Errorf("utls: TLS handshake: %w; close connection: %v", errHandshake, errClose)
+		}
+		return nil, fmt.Errorf("utls: TLS handshake: %w", errHandshake)
+	}
+
+	return tlsConn, nil
+}
+
+func (t *utlsRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	hostname := req.URL.Hostname()
+	port := req.URL.Port()
+	if port == "" {
+		port = "443"
+	}
+	addr := net.JoinHostPort(hostname, port)
+
+	tlsConn, err := t.createConnection(req.Context(), hostname, addr)
+	if err != nil {
+		return nil, err
+	}
+	return roundTripUtlsConnection(req, tlsConn)
 }
 
 // roundTripUtlsConnection selects the HTTP protocol before sending the request.
@@ -619,324 +170,6 @@ func roundTripUtlsConnection(req *http.Request, tlsConn *tls.UConn) (*http.Respo
 		closeConnection: closeConnection,
 	}
 	return resp, nil
-}
-
-type utlsTrackedResponseBody struct {
-	io.ReadCloser
-	release func()
-	once    sync.Once
-}
-
-func (b *utlsTrackedResponseBody) Close() error {
-	err := b.ReadCloser.Close()
-	b.once.Do(b.release)
-	return err
-}
-
-func cloneRequestForRetry(req *http.Request) (*http.Request, bool) {
-	if req.Body == nil || req.Body == http.NoBody {
-		return req, true
-	}
-	if req.GetBody == nil {
-		return nil, false
-	}
-	body, err := req.GetBody()
-	if err != nil {
-		return nil, false
-	}
-	clone := req.Clone(req.Context())
-	clone.Body = body
-	return clone, true
-}
-
-type utlsHTTP11RoundTripper struct {
-	transport http.RoundTripper
-}
-
-func applyUtlsHTTP11PoolSettings(tr *http.Transport) {
-	if tr == nil {
-		return
-	}
-	if tr.MaxIdleConns < defaultUtlsHTTP11MaxIdleConns {
-		tr.MaxIdleConns = defaultUtlsHTTP11MaxIdleConns
-	}
-	if tr.MaxIdleConnsPerHost < defaultUtlsHTTP11MaxIdleConnsPerHost {
-		tr.MaxIdleConnsPerHost = defaultUtlsHTTP11MaxIdleConnsPerHost
-	}
-	if tr.MaxConnsPerHost == 0 || tr.MaxConnsPerHost > defaultUtlsHTTP11MaxConnsPerHost {
-		// Cap runaway dials on the H1 fallback path. Zero means unlimited in net/http.
-		tr.MaxConnsPerHost = defaultUtlsHTTP11MaxConnsPerHost
-	}
-	if tr.IdleConnTimeout == 0 {
-		tr.IdleConnTimeout = defaultUtlsHTTP11IdleConnTimeout
-	}
-}
-
-func newUtlsHTTP11RoundTripper(proxyURL string) http.RoundTripper {
-	base := &http.Transport{
-		ForceAttemptHTTP2:   false,
-		MaxIdleConns:        defaultUtlsHTTP11MaxIdleConns,
-		MaxIdleConnsPerHost: defaultUtlsHTTP11MaxIdleConnsPerHost,
-		MaxConnsPerHost:     defaultUtlsHTTP11MaxConnsPerHost,
-		IdleConnTimeout:     defaultUtlsHTTP11IdleConnTimeout,
-		TLSNextProto:        make(map[string]func(authority string, c *cryptotls.Conn) http.RoundTripper),
-		TLSClientConfig: &cryptotls.Config{
-			NextProtos: []string{"http/1.1"},
-		},
-	}
-	var dialer proxy.Dialer = proxy.Direct
-	if proxyURL != "" {
-		proxyDialer, mode, errBuild := proxyutil.BuildDialer(proxyURL)
-		if errBuild != nil {
-			log.Errorf("utls: failed to configure HTTP/1.1 proxy dialer for %q: %v", proxyutil.Redact(proxyURL), errBuild)
-		} else if mode != proxyutil.ModeInherit && proxyDialer != nil {
-			dialer = proxyDialer
-		}
-	}
-	base.DialTLSContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
-		return dialUTLSHTTP11(ctx, dialer, network, addr)
-	}
-	return &utlsHTTP11RoundTripper{transport: base}
-}
-
-func dialUTLSHTTP11(ctx context.Context, dialer proxy.Dialer, network, addr string) (net.Conn, error) {
-	conn, err := dialer.Dial(network, addr)
-	if err != nil {
-		return nil, err
-	}
-
-	host, _, errSplit := net.SplitHostPort(addr)
-	if errSplit != nil {
-		host = addr
-	}
-	tlsConfig := &tls.Config{
-		ServerName: host,
-		NextProtos: []string{"http/1.1"},
-	}
-	spec, errSpec := chromeHTTP11ClientHelloSpec()
-	if errSpec != nil {
-		if errClose := conn.Close(); errClose != nil {
-			log.Errorf("utls HTTP/1.1 connection close after ClientHello spec error: %v", errClose)
-		}
-		return nil, errSpec
-	}
-	tlsConn := tls.UClient(conn, tlsConfig, tls.HelloCustom)
-	if errApply := tlsConn.ApplyPreset(&spec); errApply != nil {
-		if errClose := conn.Close(); errClose != nil {
-			log.Errorf("utls HTTP/1.1 connection close after ClientHello preset error: %v", errClose)
-		}
-		return nil, errApply
-	}
-	handshakeCtx, cancelHandshake := handshakeContext(ctx)
-	defer cancelHandshake()
-	if errHandshake := tlsConn.HandshakeContext(handshakeCtx); errHandshake != nil {
-		errHandshake = classifyHandshakeError(ctx, handshakeCtx, errHandshake)
-		if errClose := conn.Close(); errClose != nil {
-			log.Errorf("utls HTTP/1.1 connection close after handshake error: %v", errClose)
-		}
-		return nil, errHandshake
-	}
-	return tlsConn, nil
-}
-
-func chromeHTTP11ClientHelloSpec() (tls.ClientHelloSpec, error) {
-	return chromeClientHelloSpecWithALPN([]string{"http/1.1"}, true)
-}
-
-func chromeClientHelloSpecWithALPN(alpn []string, dropApplicationSettings bool) (tls.ClientHelloSpec, error) {
-	spec, err := tls.UTLSIdToSpec(tls.HelloChrome_Auto)
-	if err != nil {
-		return tls.ClientHelloSpec{}, err
-	}
-
-	extensions := spec.Extensions[:0]
-	alpnSet := false
-	for _, ext := range spec.Extensions {
-		switch ext.(type) {
-		case *tls.ALPNExtension:
-			extensions = append(extensions, &tls.ALPNExtension{AlpnProtocols: append([]string(nil), alpn...)})
-			alpnSet = true
-		case *tls.ApplicationSettingsExtension, *tls.ApplicationSettingsExtensionNew:
-			if dropApplicationSettings {
-				continue
-			}
-			extensions = append(extensions, ext)
-		default:
-			extensions = append(extensions, ext)
-		}
-	}
-	if !alpnSet {
-		extensions = append(extensions, &tls.ALPNExtension{AlpnProtocols: append([]string(nil), alpn...)})
-	}
-	spec.Extensions = extensions
-	return spec, nil
-}
-
-func (t *utlsHTTP11RoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
-	return t.transport.RoundTrip(req)
-}
-
-// utlsProtectedHosts contains hosts that use the adaptive Chrome HTTP/2
-// transport. Anthropic uses the separate Claude Code HTTP/1.1 wire profile.
-var utlsProtectedHosts = map[string]struct{}{
-	"chatgpt.com": {},
-}
-
-// utlsH2DegradeInitialTTL is the first window during which h2 is skipped after a
-// transport error; utlsH2DegradeMaxTTL caps the exponential backoff between
-// reprobes so h2 is retried at least every 30 minutes.
-const (
-	utlsH2DegradeInitialTTL = 2 * time.Minute
-	utlsH2DegradeMaxTTL     = 30 * time.Minute
-)
-
-// utlsH2DegradeState records how long h2 stays skipped for one cache key plus
-// the TTL used last time, so the next failure can back off exponentially.
-type utlsH2DegradeState struct {
-	until time.Time
-	ttl   time.Duration
-}
-
-// utlsH2DegradeCacheStore is a process-wide cache of protected hosts whose h2
-// transport is currently failing. State is memory only and never persisted.
-type utlsH2DegradeCacheStore struct {
-	mu     sync.Mutex
-	states map[string]utlsH2DegradeState
-	now    func() time.Time
-}
-
-var utlsH2DegradeCache = &utlsH2DegradeCacheStore{
-	states: make(map[string]utlsH2DegradeState),
-	now:    time.Now,
-}
-
-// shouldSkip reports whether h2 is still within an active degrade window for key.
-func (c *utlsH2DegradeCacheStore) shouldSkip(key string) bool {
-	if c == nil || key == "" {
-		return false
-	}
-	now := c.now()
-
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	state, ok := c.states[key]
-	return ok && now.Before(state.until)
-}
-
-// recordFailure opens or extends the degrade window for key, doubling the TTL up
-// to utlsH2DegradeMaxTTL on repeated failures.
-func (c *utlsH2DegradeCacheStore) recordFailure(key string) {
-	if c == nil || key == "" {
-		return
-	}
-	now := c.now()
-
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	ttl := utlsH2DegradeInitialTTL
-	if state, ok := c.states[key]; ok && state.ttl > 0 {
-		ttl = min(state.ttl*2, utlsH2DegradeMaxTTL)
-	}
-	c.states[key] = utlsH2DegradeState{
-		until: now.Add(ttl),
-		ttl:   ttl,
-	}
-}
-
-// recordSuccess clears any degrade window for key after h2 returns a response.
-func (c *utlsH2DegradeCacheStore) recordSuccess(key string) {
-	if c == nil || key == "" {
-		return
-	}
-
-	c.mu.Lock()
-	delete(c.states, key)
-	c.mu.Unlock()
-}
-
-// fallbackRoundTripper uses Claude Code's wire profile for Anthropic, the
-// adaptive Chrome transport for other protected hosts, and the standard
-// transport for everything else.
-type fallbackRoundTripper struct {
-	mu                      sync.Mutex
-	anthropicFn             func() http.RoundTripper
-	fallbackFn              func() http.RoundTripper
-	anthropic               http.RoundTripper
-	utls                    http.RoundTripper
-	protectedHTTP11         http.RoundTripper
-	protectedFallbackHTTP11 http.RoundTripper
-	fallback                http.RoundTripper
-	h2DegradeScope          string
-}
-
-// utlsH2DegradeScope returns the cache scope for h2 degrade state. Direct and
-// proxied outbound paths get distinct scopes; the proxy endpoint is redacted so
-// credentials never enter cache keys. An injected context RoundTripper is a
-// custom transport and must not poison global h2 protocol state, so it gets an
-// empty scope that disables the cache.
-func utlsH2DegradeScope(proxyURL string, hasInjectedRoundTripper bool) string {
-	if proxyURL != "" {
-		return "proxy:" + proxyutil.Redact(proxyURL)
-	}
-	if hasInjectedRoundTripper {
-		return ""
-	}
-	return "direct"
-}
-
-// h2DegradeKey combines the transport scope with the request hostname. An empty
-// scope yields an empty key, which disables the degrade cache for this client.
-func (f *fallbackRoundTripper) h2DegradeKey(hostname string) string {
-	if f == nil || f.h2DegradeScope == "" {
-		return ""
-	}
-	hostname = strings.ToLower(strings.TrimSpace(hostname))
-	if hostname == "" {
-		return ""
-	}
-	return f.h2DegradeScope + "\x00" + hostname
-}
-
-// Resolve credential pools only for the branch used by this client. Capturing
-// config snapshots here, rather than in the shared protected transport cache,
-// lets a reload fence old snapshots without replacing the protected transports.
-func (f *fallbackRoundTripper) anthropicRoundTripper() http.RoundTripper {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if f.anthropicFn != nil {
-		if rt := f.anthropicFn(); rt != nil {
-			f.anthropic = rt
-		}
-		f.anthropicFn = nil
-	}
-	return f.anthropic
-}
-
-func (f *fallbackRoundTripper) fallbackRoundTripper() http.RoundTripper {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if f.fallbackFn != nil {
-		if rt := f.fallbackFn(); rt != nil {
-			f.fallback = rt
-		}
-		f.fallbackFn = nil
-	}
-	return f.fallback
-}
-
-func (f *fallbackRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
-	if IsAnthropicUpstreamURL(req.URL) {
-		return f.anthropicRoundTripper().RoundTrip(req)
-	}
-	if req.URL.Scheme == "https" {
-		hostname := strings.ToLower(req.URL.Hostname())
-		if _, ok := utlsProtectedHosts[hostname]; ok {
-			return f.roundTripProtected(req)
-		}
-	}
-	return f.fallbackRoundTripper().RoundTrip(req)
 }
 
 // claudeCodeSessionCacheCapacity bounds the per-transport TLS session cache for
@@ -1202,177 +435,53 @@ func newClaudeCodeRoundTripperForDialerAndRoots(dialer proxy.Dialer, roots *x509
 	return transport
 }
 
-func (f *fallbackRoundTripper) roundTripProtected(req *http.Request) (*http.Response, error) {
-	h2Key := f.h2DegradeKey(req.URL.Hostname())
-	transports := []struct {
-		transport http.RoundTripper
-		h2        bool
-	}{
-		{transport: f.utls, h2: true},
-		{transport: f.protectedHTTP11},
-		{transport: f.protectedFallbackHTTP11},
-	}
+// fallbackRoundTripper uses provider-specific TLS fingerprints for protected
+// HTTPS hosts and falls back to the standard transport for all other requests.
+//
+// Each pooled branch may be resolved lazily on first use: a single request only
+// ever takes one branch, and building both pools up front would spend two cache
+// slots per key (evicting live standard pools with unused Anthropic pools).
+type fallbackRoundTripper struct {
+	mu          sync.Mutex
+	anthropic   http.RoundTripper
+	anthropicFn func() http.RoundTripper
+	chrome      http.RoundTripper
+	fallback    http.RoundTripper
+	fallbackFn  func() http.RoundTripper
+}
 
-	var lastErr error
-	// sentAttempts counts transports actually invoked, not the loop index, so a
-	// skipped h2 leaves HTTP/1.1 as the first real send and avoids needing GetBody.
-	sentAttempts := 0
-	for _, candidate := range transports {
-		if candidate.transport == nil {
-			continue
+func (f *fallbackRoundTripper) anthropicRoundTripper() http.RoundTripper {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.anthropicFn != nil {
+		if rt := f.anthropicFn(); rt != nil {
+			f.anthropic = rt
 		}
-		if candidate.h2 && utlsH2DegradeCache.shouldSkip(h2Key) {
-			continue
+		f.anthropicFn = nil
+	}
+	return f.anthropic
+}
+
+func (f *fallbackRoundTripper) fallbackRoundTripper() http.RoundTripper {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.fallbackFn != nil {
+		if rt := f.fallbackFn(); rt != nil {
+			f.fallback = rt
 		}
-
-		attemptReq, errReq := requestForProtectedAttempt(req, sentAttempts)
-		if errReq != nil {
-			return nil, errReq
-		}
-		resp, err := candidate.transport.RoundTrip(attemptReq)
-		sentAttempts++
-
-		if candidate.h2 {
-			// A non-nil response means the h2 transport works regardless of HTTP
-			// status, so clear the degrade window. Only a response-less transport
-			// error degrades h2.
-			if resp != nil {
-				utlsH2DegradeCache.recordSuccess(h2Key)
-			} else if err != nil {
-				utlsH2DegradeCache.recordFailure(h2Key)
-			}
-		}
-
-		if resp != nil {
-			return resp, err
-		}
-		if err != nil {
-			lastErr = err
-			continue
-		}
-		return nil, nil
+		f.fallbackFn = nil
 	}
-	return nil, lastErr
+	return f.fallback
 }
 
-func requestForProtectedAttempt(req *http.Request, attempt int) (*http.Request, error) {
-	if attempt == 0 || req.Body == nil || req.Body == http.NoBody {
-		return req, nil
+func (f *fallbackRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	if IsAnthropicUpstreamURL(req.URL) {
+		return f.anthropicRoundTripper().RoundTrip(req)
 	}
-	if req.GetBody == nil {
-		return nil, fmt.Errorf("utls protected transport fallback requires request body rewind")
+	if req.URL.Scheme == "https" && strings.EqualFold(req.URL.Hostname(), "chatgpt.com") {
+		return f.chrome.RoundTrip(req)
 	}
-	body, err := req.GetBody()
-	if err != nil {
-		return nil, fmt.Errorf("utls protected transport fallback rewind request body: %w", err)
-	}
-	clone := req.Clone(req.Context())
-	clone.Body = body
-	return clone, nil
-}
-
-// standardHTTP11Transport returns a clone of base that negotiates HTTP/1.1 only.
-// Round-trippers that are not *http.Transport (e.g. an injected context
-// RoundTripper or a uTLS round-tripper) are returned unchanged. Proxy and dial
-// settings on base are preserved; only ALPN/protocol negotiation is pinned.
-// The base is cloned, never mutated, so the shared http.DefaultTransport global
-// is left intact.
-func standardHTTP11Transport(base http.RoundTripper) http.RoundTripper {
-	tr, ok := base.(*http.Transport)
-	if !ok || tr == nil {
-		return base
-	}
-	clone := tr.Clone()
-	clone.ForceAttemptHTTP2 = false
-	// Wipe TLSNextProto to prevent an implicit HTTP/2 upgrade.
-	clone.TLSNextProto = make(map[string]func(authority string, c *cryptotls.Conn) http.RoundTripper)
-	if clone.TLSClientConfig == nil {
-		clone.TLSClientConfig = &cryptotls.Config{}
-	} else {
-		clone.TLSClientConfig = clone.TLSClientConfig.Clone()
-	}
-	// Actively advertise only HTTP/1.1 in the ALPN handshake.
-	clone.TLSClientConfig.NextProtos = []string{"http/1.1"}
-	applyUtlsHTTP11PoolSettings(clone)
-	return clone
-}
-
-type utlsClientTransportCacheStore struct {
-	mu         sync.Mutex
-	transports map[string]http.RoundTripper
-}
-
-var utlsClientTransportCache = &utlsClientTransportCacheStore{
-	transports: make(map[string]http.RoundTripper),
-}
-
-func (c *utlsClientTransportCacheStore) transport(proxyURL, authScope string) http.RoundTripper {
-	if c == nil {
-		return newUtlsFallbackRoundTripper(proxyURL, nil)
-	}
-	key := utlsClientTransportCacheKey(proxyURL, authScope)
-
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	if transport := c.transports[key]; transport != nil {
-		return transport
-	}
-	transport := newUtlsFallbackRoundTripper(proxyURL, nil)
-	c.transports[key] = transport
-	return transport
-}
-
-func utlsClientTransportCacheKey(proxyURL, authScope string) string {
-	if authScope == "" {
-		authScope = "anonymous"
-	}
-	if proxyURL == "" {
-		return "direct\x00" + authScope
-	}
-	return "proxy\x00" + proxyURL + "\x00" + authScope
-}
-
-func utlsClientTransportScope(auth *cliproxyauth.Auth) string {
-	if auth == nil {
-		return "anonymous"
-	}
-	if id := strings.TrimSpace(auth.ID); id != "" {
-		return "auth-id\x00" + id
-	}
-	if index := strings.TrimSpace(auth.Index); index != "" {
-		return "auth-index\x00" + index
-	}
-	return "anonymous"
-}
-
-func newUtlsFallbackRoundTripper(proxyURL string, ctxRoundTripper http.RoundTripper) *fallbackRoundTripper {
-	hasInjectedRoundTripper := proxyURL == "" && ctxRoundTripper != nil
-	var anthropicRT http.RoundTripper = cachedClaudeCodeRoundTripper(proxyURL)
-	var utlsRT http.RoundTripper = newUtlsRoundTripper(proxyURL)
-	var protectedHTTP11Transport http.RoundTripper = newUtlsHTTP11RoundTripper(proxyURL)
-	var standardTransport http.RoundTripper = http.DefaultTransport
-	if proxyURL != "" {
-		if transport := buildProxyTransport(proxyURL); transport != nil {
-			standardTransport = transport
-		}
-	} else if hasInjectedRoundTripper {
-		anthropicRT = ctxRoundTripper
-		utlsRT = ctxRoundTripper
-		protectedHTTP11Transport = ctxRoundTripper
-		standardTransport = ctxRoundTripper
-	}
-	protectedFallbackHTTP11Transport := standardHTTP11Transport(standardTransport)
-	h2DegradeScope := utlsH2DegradeScope(proxyURL, hasInjectedRoundTripper)
-
-	return &fallbackRoundTripper{
-		anthropic:               anthropicRT,
-		utls:                    utlsRT,
-		protectedHTTP11:         protectedHTTP11Transport,
-		protectedFallbackHTTP11: protectedFallbackHTTP11Transport,
-		fallback:                standardTransport,
-		h2DegradeScope:          h2DegradeScope,
-	}
+	return f.fallbackRoundTripper().RoundTrip(req)
 }
 
 // NewUtlsHTTPClient creates an HTTP client using provider-specific TLS
@@ -1404,39 +513,52 @@ func NewUtlsHTTPClient(ctx context.Context, cfg *config.Config, auth *cliproxyau
 		ctxRoundTripper, _ = ctx.Value("cliproxy.roundtripper").(http.RoundTripper)
 	}
 
-	var transport http.RoundTripper
-	if proxyURL == "" && ctxRoundTripper != nil {
-		transport = newUtlsFallbackRoundTripper(proxyURL, ctxRoundTripper)
+	var chromeRT http.RoundTripper = newUtlsRoundTripper(proxyURL)
+	var anthropicRT http.RoundTripper = cachedClaudeCodeRoundTripper(proxyURL)
+	var standardTransport http.RoundTripper = http.DefaultTransport
+	var anthropicFn, fallbackFn func() http.RoundTripper
+	if proxyURL != "" {
+		fallbackFn = func() http.RoundTripper {
+			if transport := pooledProxyTransport(proxyURL, cfg, auth); transport != nil {
+				return transport
+			}
+			return standardTransport
+		}
+		// The Anthropic path has its own TLS fingerprint, so it needs its own pool kind.
+		anthropicFn = func() http.RoundTripper {
+			if transport := pooledClaudeCodeTransport(proxyURL, cfg, auth); transport != nil {
+				return transport
+			}
+			return anthropicRT
+		}
+	} else if ctxRoundTripper != nil {
+		chromeRT = ctxRoundTripper
+		anthropicRT = ctxRoundTripper
+		standardTransport = ctxRoundTripper
 	} else {
-		transport = utlsClientTransportCache.transport(proxyURL, utlsClientTransportScope(auth))
-	}
-
-	if _, pooled := resolveProxyPoolSettings(auth); pooled && !(proxyURL == "" && ctxRoundTripper != nil) {
-		base := transport.(*fallbackRoundTripper)
-		transport = &fallbackRoundTripper{
-			anthropic: base.anthropic,
-			anthropicFn: func() http.RoundTripper {
-				if tr := pooledClaudeCodeTransport(proxyURL, cfg, auth); tr != nil {
-					return tr
-				}
-				return base.anthropic
-			},
-			utls:                    base.utls,
-			protectedHTTP11:         base.protectedHTTP11,
-			protectedFallbackHTTP11: base.protectedFallbackHTTP11,
-			fallback:                base.fallback,
-			fallbackFn: func() http.RoundTripper {
-				if tr := pooledProxyTransport(proxyURL, cfg, auth); tr != nil {
-					return tr
-				}
-				return base.fallback
-			},
-			h2DegradeScope: base.h2DegradeScope,
+		// A credential opt-in applies here too; an injected RoundTripper keeps priority.
+		fallbackFn = func() http.RoundTripper {
+			if transport := pooledProxyTransport("", cfg, auth); transport != nil {
+				return transport
+			}
+			return standardTransport
+		}
+		anthropicFn = func() http.RoundTripper {
+			if transport := pooledClaudeCodeTransport("", cfg, auth); transport != nil {
+				return transport
+			}
+			return anthropicRT
 		}
 	}
 
 	client := &http.Client{
-		Transport: transport,
+		Transport: &fallbackRoundTripper{
+			anthropic:   anthropicRT,
+			anthropicFn: anthropicFn,
+			chrome:      chromeRT,
+			fallback:    standardTransport,
+			fallbackFn:  fallbackFn,
+		},
 	}
 	if timeout > 0 {
 		client.Timeout = timeout

@@ -4,12 +4,15 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/MoeForge/moego/json"
+	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	runtimeexecutor "github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor"
 	sdkAuth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 )
@@ -382,18 +385,40 @@ func TestAPIToolsInFlightAntigravityRefreshDoesNotOverwriteSwitchedAPIKey(t *tes
 	}
 }
 
-func TestAPIToolsAntigravityRefreshUpdatesLastRefreshedAt(t *testing.T) {
+func TestAPICallRefreshesExpiredAntigravityOAuthToken(t *testing.T) {
+	var refreshCalls atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"access_token":"refreshed-ag-tok","refresh_token":"rt-new","expires_in":3600}`))
+		switch r.URL.Path {
+		case "/token":
+			refreshCalls.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"access_token":"refreshed-ag-tok","refresh_token":"rt-new","expires_in":3600}`))
+		case "/upstream":
+			if got := r.Header.Get("Authorization"); got != "Bearer refreshed-ag-tok" {
+				t.Errorf("Authorization = %q, want refreshed token", got)
+			}
+			if r.Host != "management.example" {
+				t.Errorf("Host = %q, want management.example", r.Host)
+			}
+			var body map[string]string
+			if errDecode := json.NewDecoder(r.Body).Decode(&body); errDecode != nil {
+				t.Errorf("decode upstream request: %v", errDecode)
+			} else if body["token"] != "refreshed-ag-tok" {
+				t.Errorf("body token = %q, want refreshed token", body["token"])
+			}
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			http.NotFound(w, r)
+		}
 	}))
 	defer srv.Close()
 
 	prevURL := antigravityOAuthTokenURL
-	antigravityOAuthTokenURL = srv.URL
+	antigravityOAuthTokenURL = srv.URL + "/token"
 	defer func() { antigravityOAuthTokenURL = prevURL }()
 
 	mgr := coreauth.NewManager(nil, nil, nil)
+	mgr.RegisterExecutor(runtimeexecutor.NewAntigravityExecutor(&config.Config{}))
 	ctx := context.Background()
 	oldRefreshed := time.Now().Add(-2 * time.Hour).Truncate(time.Second)
 	initial := &coreauth.Auth{
@@ -419,15 +444,31 @@ func TestAPIToolsAntigravityRefreshUpdatesLastRefreshedAt(t *testing.T) {
 	}
 
 	h := &Handler{authManager: mgr}
-	requestAuth := registered.Clone()
-	tok, errRef := h.refreshAntigravityOAuthAccessToken(ctx, requestAuth, "")
-	if errRef != nil || tok != "refreshed-ag-tok" {
-		t.Fatalf("refreshAntigravityOAuthAccessToken() = (%q, %v), want (refreshed-ag-tok, nil)", tok, errRef)
+	router := gin.New()
+	router.POST("/", h.APICall)
+	body := `{"auth_index":"` + registered.EnsureIndex() + `","method":"POST","url":"` + srv.URL + `/upstream",` +
+		`"header":{"Authorization":"Bearer $TOKEN$","Host":"management.example"},"data":"{\"token\":\"$TOKEN$\"}"}`
+	recorder := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	router.ServeHTTP(recorder, req)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("status code = %d, want %d; body = %s", recorder.Code, http.StatusOK, recorder.Body.String())
 	}
-	if coreauth.AntigravityAccessToken(requestAuth) != tok {
-		t.Fatal("executor credential does not match the refreshed request token")
+	var response apiCallResponse
+	if errDecode := json.NewDecoder(recorder.Body).Decode(&response); errDecode != nil {
+		t.Fatalf("decode response: %v", errDecode)
+	}
+	if response.StatusCode != http.StatusNoContent {
+		t.Fatalf("upstream status code = %d, want %d", response.StatusCode, http.StatusNoContent)
+	}
+	if refreshCalls.Load() != 1 {
+		t.Fatalf("refresh calls = %d, want 1", refreshCalls.Load())
 	}
 	got, _ := mgr.GetByID(initial.ID)
+	if token := coreauth.AntigravityAccessToken(got); token != "refreshed-ag-tok" {
+		t.Fatalf("manager access token = %q, want refreshed token", token)
+	}
 	if !got.LastRefreshedAt.After(oldRefreshed) {
 		t.Fatalf("LastRefreshedAt was not updated: got %v, want after %v", got.LastRefreshedAt, oldRefreshed)
 	}

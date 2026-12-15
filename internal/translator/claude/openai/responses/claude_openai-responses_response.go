@@ -1515,9 +1515,9 @@ func (st *claudeToResponsesState) applyTerminalOutputsAndUsageDoc(terminalDoc *o
 		_ = itemDoc.Set("id", reasoning.ID)
 		_ = itemDoc.Set("status", status)
 		_ = itemDoc.Set("encrypted_content", reasoning.Signature)
-		summaryDoc := ojson.NewDocString(`{"type":"summary_text","text":""}`)
-		_ = summaryDoc.Set("text", reasoning.Text)
-		translatorcommon.SetRawArrayItemsDoc(itemDoc, "summary", [][]byte{summaryDoc.Bytes()})
+		summary := []byte(`{"type":"summary_text","text":""}`)
+		summary, _ = ojson.SetBytes(summary, "text", reasoning.Text)
+		translatorcommon.SetRawArrayItemsDoc(itemDoc, "summary", [][]byte{summary})
 		_ = outputsWrapperDoc.SetRawBytes(fmt.Sprintf("arr.%d", reasoning.OutputIndex), itemDoc.Bytes())
 		hasOutputs = true
 	}

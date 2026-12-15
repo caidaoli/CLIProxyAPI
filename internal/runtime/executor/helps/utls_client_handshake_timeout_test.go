@@ -175,10 +175,7 @@ func TestUtlsRoundTripperHandshakeTimeoutBoundsSilentPeer(t *testing.T) {
 
 	connectionDone := make(chan error, 1)
 	go func() {
-		h2Conn, tlsConn, errConnect := roundTripper.createConnection(ctx, "chatgpt.com", "chatgpt.com:443")
-		if h2Conn != nil {
-			errConnect = errors.Join(errConnect, h2Conn.Close())
-		}
+		tlsConn, errConnect := roundTripper.createConnection(ctx, "chatgpt.com", "chatgpt.com:443")
 		if tlsConn != nil {
 			errConnect = errors.Join(errConnect, tlsConn.Close())
 		}
@@ -195,51 +192,6 @@ func TestUtlsRoundTripperHandshakeTimeoutBoundsSilentPeer(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("Chrome-path TLS handshake with silent peer was not bounded by the configured timeout")
-	}
-	select {
-	case <-serverDone:
-	case <-time.After(5 * time.Second):
-		t.Fatal("server did not observe the failed handshake connection being closed")
-	}
-}
-
-// TestUTLSHTTP11DialHandshakeTimeoutBoundsSilentPeer covers the protected-host
-// uTLS HTTP/1.1 fallback: after an h2 handshake timeout the next attempt must
-// also be bounded, otherwise the fallback chain hangs on the same silent peer.
-func TestUTLSHTTP11DialHandshakeTimeoutBoundsSilentPeer(t *testing.T) {
-	clientConn, serverConn := net.Pipe()
-	t.Cleanup(func() {
-		if errClose := serverConn.Close(); errClose != nil && !errors.Is(errClose, io.ErrClosedPipe) && !errors.Is(errClose, net.ErrClosed) {
-			t.Errorf("close server connection: %v", errClose)
-		}
-	})
-	serverDone := make(chan struct{})
-	go func() {
-		defer close(serverDone)
-		_, _ = io.Copy(io.Discard, serverConn)
-	}()
-
-	dialer := contextDialerFunc(func(context.Context, string, string) (net.Conn, error) {
-		return clientConn, nil
-	})
-	ctx := withTLSHandshakeTimeout(context.Background(), 100*time.Millisecond)
-
-	connectionDone := make(chan error, 1)
-	go func() {
-		conn, errConnect := dialUTLSHTTP11(ctx, dialer, "tcp", "chatgpt.com:443")
-		if conn != nil {
-			errConnect = errors.Join(errConnect, conn.Close())
-		}
-		connectionDone <- errConnect
-	}()
-
-	select {
-	case errConnect := <-connectionDone:
-		if !cliproxyexecutor.IsConfiguredTLSHandshakeTimeoutError(errConnect) {
-			t.Fatalf("dialUTLSHTTP11 error = %v, want typed configured TLS handshake timeout", errConnect)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("uTLS HTTP/1.1 handshake with silent peer was not bounded by the configured timeout")
 	}
 	select {
 	case <-serverDone:
@@ -272,10 +224,7 @@ func TestUtlsRoundTripperWithoutHandshakeBoundWaitsForCaller(t *testing.T) {
 
 	connectionDone := make(chan error, 1)
 	go func() {
-		h2Conn, tlsConn, errConnect := roundTripper.createConnection(ctx, "chatgpt.com", "chatgpt.com:443")
-		if h2Conn != nil {
-			errConnect = errors.Join(errConnect, h2Conn.Close())
-		}
+		tlsConn, errConnect := roundTripper.createConnection(ctx, "chatgpt.com", "chatgpt.com:443")
 		if tlsConn != nil {
 			errConnect = errors.Join(errConnect, tlsConn.Close())
 		}

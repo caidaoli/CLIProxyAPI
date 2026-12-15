@@ -18,6 +18,8 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/modelconfig"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/pluginhost"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor"
+	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
 
@@ -60,6 +62,79 @@ func TestManagementV8RoutesShareAccessControl(t *testing.T) {
 				if recorder.Code != tc.want {
 					t.Fatalf("%s: status=%d want=%d body=%s", route, recorder.Code, tc.want, recorder.Body.String())
 				}
+			}
+		})
+	}
+}
+
+func TestManagementV8APICallClaude(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	t.Setenv("MANAGEMENT_PASSWORD", "test-password")
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Observed-Authorization", r.Header.Get("Authorization"))
+		w.Header().Set("X-Observed-API-Key", r.Header.Get("X-Api-Key"))
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(upstream.Close)
+
+	cfg := &config.Config{}
+	manager := coreauth.NewManager(nil, nil, nil)
+	manager.RegisterExecutor(executor.NewClaudeExecutor(cfg))
+	for _, auth := range []*coreauth.Auth{
+		{ID: "claude", Index: "claude", Provider: "claude", Status: coreauth.StatusActive, Metadata: map[string]any{"access_token": "claude-token"}},
+		{ID: "missing-token", Index: "missing-token", Provider: "claude", Status: coreauth.StatusActive},
+	} {
+		if _, errRegister := manager.Register(context.Background(), auth); errRegister != nil {
+			t.Fatal(errRegister)
+		}
+	}
+	h := management.NewHandlerWithoutConfigFilePath(cfg, manager)
+	s := &Server{cfg: cfg, engine: gin.New(), mgmt: h}
+	s.managementRoutesEnabled.Store(true)
+	s.registerManagementRoutes()
+
+	const v8Route = "/v8/management/requests/api-call"
+	for _, tc := range []struct {
+		name, route, authIndex, authorization, apiKey string
+		status                                        int
+	}{
+		{"v8 forwards caller headers", v8Route, "claude", "Token claude-token", "caller-key", http.StatusOK},
+		{"v8 reports missing token", v8Route, "missing-token", "", "", http.StatusBadRequest},
+		{"v0 uses provider authentication", "/v0/management/api-call", "claude", "Bearer claude-token", "", http.StatusOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := fmt.Sprintf(`{"auth_index":%q,"method":"GET","url":%q,"header":{"Authorization":"Token $TOKEN$","X-Api-Key":"caller-key"}}`, tc.authIndex, upstream.URL)
+			req := httptest.NewRequest(http.MethodPost, tc.route, strings.NewReader(body))
+			req.RemoteAddr = "127.0.0.1:1234"
+			req.Header.Set("Authorization", "Bearer test-password")
+			req.Header.Set("Content-Type", "application/json")
+			response := httptest.NewRecorder()
+			s.engine.ServeHTTP(response, req)
+			if response.Code != tc.status {
+				t.Fatalf("management status = %d, want %d; body = %s", response.Code, tc.status, response.Body.String())
+			}
+			var result struct {
+				StatusCode int         `json:"status_code"`
+				Header     http.Header `json:"header"`
+				Error      string      `json:"error"`
+			}
+			if errDecode := json.NewDecoder(response.Body).Decode(&result); errDecode != nil {
+				t.Fatal(errDecode)
+			}
+			if tc.status == http.StatusBadRequest {
+				if result.Error != "auth token not found" {
+					t.Fatalf("error = %q, want %q", result.Error, "auth token not found")
+				}
+				return
+			}
+			if result.StatusCode != http.StatusNoContent {
+				t.Errorf("upstream status = %d, want %d", result.StatusCode, http.StatusNoContent)
+			}
+			if got := result.Header.Get("X-Observed-Authorization"); got != tc.authorization {
+				t.Errorf("upstream Authorization = %q, want %q", got, tc.authorization)
+			}
+			if got := result.Header.Get("X-Observed-API-Key"); got != tc.apiKey {
+				t.Errorf("upstream X-Api-Key = %q, want %q", got, tc.apiKey)
 			}
 		})
 	}

@@ -240,21 +240,17 @@ func applyPayloadConfigWithTrackedPathsForExecutorAndAuthDocWithHooks(cfg *confi
 			candidates = payloadModelCandidates(model, requestedModel, sourceModelIDs...)
 		}
 	}
-	codexUserAgent := IsCodexUserAgent(headers)
-	skipCodexIntNorm := shouldSkipCodexToolIntegerNormalization(targetExecutor, protocol, model)
-	mayRewriteModel := codexUserAgent &&
+	deferCodexIntNorm := IsCodexUserAgent(headers) &&
 		isCopilotModelSensitiveCodexIntNorm(targetExecutor, protocol) &&
 		root == "" &&
 		hasPayloadRules &&
+		len(candidates) > 0 &&
 		payloadRulesMayWriteModel(rules, protocol, fromProtocol, headers, candidates, root, modelPath)
-	var normalizedSlots map[string]string
-	normalizationOptions := CodexToolIntegerNormalizationOptions{ResolveToolName: hooks.resolveCodexToolName}
-	if mayRewriteModel {
-		normalizationOptions.OnChange = func(typePath, previousRaw string) {
-			if normalizedSlots == nil {
-				normalizedSlots = make(map[string]string)
-			}
-			normalizedSlots[typePath] = previousRaw
+	if !deferCodexIntNorm && IsCodexUserAgent(headers) && !shouldSkipCodexToolIntegerNormalization(targetExecutor, protocol, model) {
+		if NormalizeCodexToolIntegerTypesDocWithOptions(doc, headers, CodexToolIntegerNormalizationOptions{
+			ResolveToolName: hooks.resolveCodexToolName,
+		}) {
+			mutated = true
 		}
 	}
 	disableImageGenMode := config.DisableImageGenerationOff
@@ -280,10 +276,8 @@ func applyPayloadConfigWithTrackedPathsForExecutorAndAuthDocWithHooks(cfg *confi
 			}
 		}
 	}
-	// Rules match the schema for the selected model. Record changes after stripping
-	// image tools so they can be reverted by path if a rule switches the model.
-	if codexUserAgent && !skipCodexIntNorm && NormalizeCodexToolIntegerTypesDocWithOptions(doc, headers, normalizationOptions) {
-		mutated = true
+	if cfg == nil {
+		return touched, mutated
 	}
 
 	markTouched := func(resolvedPath string) {
@@ -310,12 +304,10 @@ func applyPayloadConfigWithTrackedPathsForExecutorAndAuthDocWithHooks(cfg *confi
 			originalHadEmptyTools := len(original) > 0 && origTools.Exists() && origTools.IsArray() && len(origTools.Array()) == 0
 			userWroteToolChoice := false
 			var userWrittenPaths []string
-			modelWritten := false
 			noteRuleWrite := func(resolvedPath string) {
 				markTouched(resolvedPath)
-				if mayRewriteModel {
+				if deferCodexIntNorm && resolvedPath != "" {
 					userWrittenPaths = append(userWrittenPaths, resolvedPath)
-					modelWritten = modelWritten || payloadRuleTargetsPath(resolvedPath, modelPath)
 				}
 				if toolChoicePath != "" && payloadRuleTargetsPath(resolvedPath, toolChoicePath) {
 					userWroteToolChoice = true
@@ -336,39 +328,48 @@ func applyPayloadConfigWithTrackedPathsForExecutorAndAuthDocWithHooks(cfg *confi
 					autoInjectedToolIdx = -1
 				}
 			}
-			reconcileCodexIntNorm := func() {
-				if !modelWritten {
+			var normalizedSlots map[string]string
+			reconcileDeferredCodexIntNorm := func() {
+				if !deferCodexIntNorm {
 					return
 				}
-				modelWritten = false
 				effectiveModel := model
 				if modelNode := doc.Get(modelPath); modelNode.Type == ojson.String {
 					if trimmed := strings.TrimSpace(modelNode.String()); trimmed != "" {
 						effectiveModel = trimmed
 					}
 				}
-				skip := isCopilotOpenAIModel(effectiveModel)
-				if skip == skipCodexIntNorm {
-					return
-				}
-				skipCodexIntNorm = skip
-				if !skip {
-					normalizationOptions.ShouldSkip = func(typePath string) bool {
-						return userTouchedPayloadPath(userWrittenPaths, typePath)
-					}
-					if NormalizeCodexToolIntegerTypesDocWithOptions(doc, headers, normalizationOptions) {
+				if !shouldSkipCodexToolIntegerNormalization(targetExecutor, protocol, effectiveModel) {
+					if NormalizeCodexToolIntegerTypesDocWithOptions(doc, headers, CodexToolIntegerNormalizationOptions{
+						ShouldSkip: func(typePath string) bool {
+							return userTouchedPayloadPath(userWrittenPaths, typePath)
+						},
+						ResolveToolName: hooks.resolveCodexToolName,
+						OnChange: func(typePath, previousRaw string) {
+							if normalizedSlots == nil {
+								normalizedSlots = make(map[string]string)
+							}
+							if _, exists := normalizedSlots[typePath]; !exists {
+								normalizedSlots[typePath] = previousRaw
+							}
+						},
+					}) {
 						mutated = true
 					}
 					return
 				}
 				for slotPath, prevRaw := range normalizedSlots {
-					if !userTouchedPayloadPath(userWrittenPaths, slotPath) && doc.Get(slotPath).Exists() {
+					if userTouchedPayloadPath(userWrittenPaths, slotPath) {
+						delete(normalizedSlots, slotPath)
+						continue
+					}
+					if doc.Get(slotPath).Exists() {
 						if errSet := doc.SetRaw(slotPath, prevRaw); errSet == nil {
 							mutated = true
 						}
 					}
+					delete(normalizedSlots, slotPath)
 				}
-				clear(normalizedSlots)
 			}
 			noteRuleDelete := func(resolvedPath string) {
 				if autoInjectedToolIdx < 0 || toolsPath == "" || !payloadRuleTargetsPath(resolvedPath, toolsPath) {
@@ -569,17 +570,28 @@ func applyPayloadConfigWithTrackedPathsForExecutorAndAuthDocWithHooks(cfg *confi
 					}
 				}
 			}
-			// Reconcile model-sensitive schemas before Replace and Filter inspect them.
-			reconcileCodexIntNorm()
+			// Reconcile deferred Copilot Codex tool integer normalization against the
+			// post-override model before Replace and Filter run so text replacements
+			// observe the normalized business payload and user schema edits are preserved.
+			reconcileDeferredCodexIntNorm()
 			// Replace selected strings after overrides and before final field deletion.
 			for i := range rules.Replace {
 				rule := &rules.Replace[i]
 				if rule.Validate() != nil || !payloadModelRulesMatchDoc(rule.Models, protocol, fromProtocol, headers, doc, root, candidates) {
 					continue
 				}
-				if replacePayloadTextDoc(doc, protocol, root, rule, i, noteRuleWrite) {
+				ruleWroteModel := false
+				replaceNoteWrite := func(resolvedPath string) {
+					noteRuleWrite(resolvedPath)
+					if deferCodexIntNorm && payloadRuleTargetsPath(resolvedPath, modelPath) {
+						ruleWroteModel = true
+					}
+				}
+				if replacePayloadTextDoc(doc, protocol, root, rule, i, replaceNoteWrite) {
 					mutated = true
-					reconcileCodexIntNorm()
+					if ruleWroteModel {
+						reconcileDeferredCodexIntNorm()
+					}
 				}
 			}
 			// Apply filter rules: remove matching paths from payload.

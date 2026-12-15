@@ -138,7 +138,7 @@ func newModelCooldownError(model, provider string, resetIn time.Duration) *model
 }
 
 func newModelCooldownErrorWithCause(model, provider string, resetIn time.Duration, cause error) *modelCooldownError {
-	return newModelCooldownErrorForCandidates(model, provider, resetIn, cause, isClaudeCooldownProvider(provider), nil)
+	return newModelCooldownErrorForCandidates(model, provider, resetIn, cause, isClaudeProvider(provider), nil)
 }
 
 func newModelCooldownErrorForCandidates(model, provider string, resetIn time.Duration, cause error, claudeCooldown bool, claudeSignals map[string]string) *modelCooldownError {
@@ -155,7 +155,7 @@ func newModelCooldownErrorForCandidates(model, provider string, resetIn time.Dur
 	}
 }
 
-func isClaudeCooldownProvider(provider string) bool {
+func isClaudeProvider(provider string) bool {
 	return strings.EqualFold(strings.TrimSpace(provider), "claude")
 }
 

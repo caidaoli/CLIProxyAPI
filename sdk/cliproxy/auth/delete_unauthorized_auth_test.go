@@ -197,6 +197,48 @@ func TestManagerMarkResultKeepsRequestScopedUnauthorizedAuthWhenDeleteEnabled(t 
 	}
 }
 
+func TestClaudeCredentialsFollowUpstreamWhenDeletionEnabled(t *testing.T) {
+	SetDeleteUnauthorizedAuth(true)
+	t.Cleanup(func() { SetDeleteUnauthorizedAuth(false) })
+
+	t.Run("request unauthorized", func(t *testing.T) {
+		store := &deleteTrackingStore{}
+		manager := NewManager(store, nil, nil)
+		auth := &Auth{ID: "claude-key", Provider: "claude", Attributes: map[string]string{AttributeAuthKind: AuthKindAPIKey}}
+		if _, err := manager.Register(t.Context(), auth); err != nil {
+			t.Fatal(err)
+		}
+		manager.MarkResult(t.Context(), Result{
+			AuthID: auth.ID, Model: "claude-sonnet-4-6",
+			Error: &Error{HTTPStatus: http.StatusUnauthorized, Message: "unauthorized"},
+		})
+		if _, ok := manager.GetByID(auth.ID); !ok || len(store.deleted()) != 0 {
+			t.Fatalf("Claude credential removed on 401, deleted = %v", store.deleted())
+		}
+	})
+
+	t.Run("expired OAuth grant", func(t *testing.T) {
+		store := &deleteTrackingStore{}
+		manager := NewManager(store, nil, nil)
+		manager.RegisterExecutor(&oauthRefreshFailureExecutor{
+			schedulerProviderTestExecutor: schedulerProviderTestExecutor{provider: "claude"},
+			err:                           &refreshOAuthError{status: http.StatusBadRequest, code: "invalid_grant", message: "invalid_grant"},
+		})
+		const id = "claude-oauth"
+		registerExpiredRefreshAuth(t, manager, id, "claude")
+		if _, err := manager.ForceRefreshAuth(t.Context(), id); err == nil {
+			t.Fatal("expected refresh to fail")
+		}
+		auth, ok := manager.GetByID(id)
+		if !ok || len(store.deleted()) != 0 {
+			t.Fatalf("Claude credential removed after invalid_grant, deleted = %v", store.deleted())
+		}
+		if auth.StatusMessage != "invalid grant (retrying)" || auth.NextRefreshAfter.IsZero() {
+			t.Fatalf("expected refresh backoff, got status %q, next refresh %v", auth.StatusMessage, auth.NextRefreshAfter)
+		}
+	})
+}
+
 func TestManagerMarkResultDeletesUnauthorizedAuthWhenEnabled(t *testing.T) {
 	SetDeleteUnauthorizedAuth(true)
 	t.Cleanup(func() { SetDeleteUnauthorizedAuth(false) })

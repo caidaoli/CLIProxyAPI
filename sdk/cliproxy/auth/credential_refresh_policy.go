@@ -164,8 +164,7 @@ func (p RefreshPolicy) CredentialCheck(a *Auth, now time.Time, interval time.Dur
 		}
 		return CredentialRefreshCheck{Next: laterTime(siwc, now)}
 	}
-	if caps.AcquireMissingToken || (strings.EqualFold(strings.TrimSpace(a.Provider), "codex") &&
-		a.RejectedAccessToken != "" && a.RejectedAccessToken == authAccessToken(a) && authHasRefreshCredential(a)) {
+	if caps.AcquireMissingToken {
 		return CredentialRefreshCheck{Next: now}
 	}
 	last := a.LastRefreshedAt

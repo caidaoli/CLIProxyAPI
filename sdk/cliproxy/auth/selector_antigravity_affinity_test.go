@@ -27,6 +27,56 @@ func antigravityTestFNVSessionID(cascadeID string) string {
 	return strconv.FormatInt(int64(h.Sum64()), 10)
 }
 
+func TestAntigravitySessionRetryRebinds(t *testing.T) {
+	const model = "claude-sonnet-4-6"
+	const first, second = "ag-retry-a", "ag-retry-b"
+	opts := cliproxyexecutor.Options{Headers: http.Header{"Session_id": {"ag-retry"}}}
+	t.Run("single provider", func(t *testing.T) {
+		selector := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{Fallback: &FillFirstSelector{}})
+		t.Cleanup(selector.Stop)
+		manager := NewManager(nil, selector, nil)
+		manager.RegisterExecutor(scriptedFailoverExecutor{provider: "antigravity"})
+		registerRetryRoundLocalAuths(t, manager, "antigravity", model, map[string]int{first: 0, second: 0})
+
+		for i, want := range []string{first, second, second} {
+			var tried map[string]struct{}
+			if i == 1 {
+				tried = map[string]struct{}{first: {}}
+			}
+			got, err := manager.SelectAuthExcluding(t.Context(), "antigravity", model, opts, tried)
+			if err != nil || got.ID != want {
+				t.Fatalf("selection %d = %v, err = %v, want %s", i, got, err, want)
+			}
+		}
+	})
+	t.Run("mixed providers", func(t *testing.T) {
+		selector := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{Fallback: &FillFirstSelector{}})
+		t.Cleanup(selector.Stop)
+		manager := NewManager(nil, selector, nil)
+		registerRetryRoundLocalAuths(t, manager, "claude", model, map[string]int{first: 0})
+		registerRetryRoundLocalAuths(t, manager, "antigravity", model, map[string]int{second: 0})
+		manager.RegisterExecutor(scriptedFailoverExecutor{provider: "antigravity"})
+		failOnce := false
+		manager.RegisterExecutor(scriptedFailoverExecutor{
+			provider: "claude",
+			execute: func(_ context.Context, auth *Auth, _ cliproxyexecutor.Request, _ cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
+				if failOnce {
+					failOnce = false
+					return cliproxyexecutor.Response{}, &Error{Message: "connection reset by peer"}
+				}
+				return cliproxyexecutor.Response{Payload: []byte(auth.ID)}, nil
+			},
+		})
+		for i, want := range []string{first, second, second} {
+			failOnce = i == 1
+			got, err := manager.Execute(t.Context(), []string{"claude", "antigravity"}, cliproxyexecutor.Request{Model: model}, opts)
+			if err != nil || string(got.Payload) != want {
+				t.Fatalf("request %d = %q, err = %v, want %s", i, got.Payload, err, want)
+			}
+		}
+	})
+}
+
 func TestSessionAffinityAntigravityOrchestratorModelSwitchStaysOnSameAuth(t *testing.T) {
 	t.Parallel()
 

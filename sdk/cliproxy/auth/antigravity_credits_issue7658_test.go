@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -582,41 +583,47 @@ func TestAntigravityCreditsExecute_RespectsMaxRetryCredentials(t *testing.T) {
 			}
 		})
 
-		t.Run(mode+"/capped_at_1_allows_single_credits_attempt", func(t *testing.T) {
-			manager, exec, authIDs := setupIssue7658CreditsManager(t, "ag-7658-cap1-"+mode, model, 3, nil, 1, func(idx int, auth *Auth) {
-				if idx == 3 {
-					auth.Attributes["priority"] = "10"
+		for _, limit := range []int{1, 2} {
+			t.Run(fmt.Sprintf("%s/credits_after_%d_normal_attempts", mode, limit), func(t *testing.T) {
+				manager, exec, authIDs := setupIssue7658CreditsManager(t, "ag-7658-cap-"+mode, model, 3, nil, limit, func(idx int, auth *Auth) {
+					if idx == 3 {
+						auth.Attributes["priority"] = "10"
+					}
+				})
+				exec.executeFn = func(ctx context.Context, _ *Auth, _ cliproxyexecutor.Request, _ cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
+					if !AntigravityCreditsRequested(ctx) {
+						return cliproxyexecutor.Response{}, &Error{HTTPStatus: http.StatusServiceUnavailable, Message: "MODEL_CAPACITY_EXHAUSTED"}
+					}
+					return cliproxyexecutor.Response{}, &Error{HTTPStatus: http.StatusTooManyRequests, Message: "quota exhausted"}
+				}
+				exec.streamFn = func(ctx context.Context, _ *Auth, _ cliproxyexecutor.Request, _ cliproxyexecutor.Options) (*cliproxyexecutor.StreamResult, error) {
+					if !AntigravityCreditsRequested(ctx) {
+						return nil, &Error{HTTPStatus: http.StatusServiceUnavailable, Message: "MODEL_CAPACITY_EXHAUSTED"}
+					}
+					return nil, &Error{HTTPStatus: http.StatusTooManyRequests, Message: "quota exhausted"}
+				}
+
+				var errRun error
+				if stream {
+					_, errRun = manager.ExecuteStream(context.Background(), []string{"antigravity"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{})
+				} else {
+					_, errRun = manager.Execute(context.Background(), []string{"antigravity"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{})
+				}
+				if errRun == nil {
+					t.Fatal("expected error, got nil")
+				}
+				if normal := exec.NormalCalls(); len(normal) != limit || normal[0] != authIDs[2] {
+					t.Fatalf("normalCalls = %v, want %d starting with %s", normal, limit, authIDs[2])
+				}
+				want := []string{authIDs[2]}
+				if limit == 2 {
+					want = []string{authIDs[0], authIDs[2]}
+				}
+				if credits := exec.CreditsCalls(); !slices.Equal(credits, want) {
+					t.Fatalf("creditsCalls = %v, want eligible credentials by ID %v", credits, want)
 				}
 			})
-			exec.executeFn = func(ctx context.Context, _ *Auth, _ cliproxyexecutor.Request, _ cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
-				if !AntigravityCreditsRequested(ctx) {
-					return cliproxyexecutor.Response{}, &Error{HTTPStatus: http.StatusServiceUnavailable, Message: "MODEL_CAPACITY_EXHAUSTED"}
-				}
-				return cliproxyexecutor.Response{}, &Error{HTTPStatus: http.StatusTooManyRequests, Message: "quota exhausted"}
-			}
-			exec.streamFn = func(ctx context.Context, _ *Auth, _ cliproxyexecutor.Request, _ cliproxyexecutor.Options) (*cliproxyexecutor.StreamResult, error) {
-				if !AntigravityCreditsRequested(ctx) {
-					return nil, &Error{HTTPStatus: http.StatusServiceUnavailable, Message: "MODEL_CAPACITY_EXHAUSTED"}
-				}
-				return nil, &Error{HTTPStatus: http.StatusTooManyRequests, Message: "quota exhausted"}
-			}
-
-			var errRun error
-			if stream {
-				_, errRun = manager.ExecuteStream(context.Background(), []string{"antigravity"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{})
-			} else {
-				_, errRun = manager.Execute(context.Background(), []string{"antigravity"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{})
-			}
-			if errRun == nil {
-				t.Fatal("expected error, got nil")
-			}
-			if normal := exec.NormalCalls(); len(normal) != 1 {
-				t.Fatalf("normalCalls = %v (len %d), want 1", normal, len(normal))
-			}
-			if credits := exec.CreditsCalls(); len(credits) != 1 || credits[0] != authIDs[2] {
-				t.Fatalf("creditsCalls = %v, want highest-priority credential [%s]", credits, authIDs[2])
-			}
-		})
+		}
 	}
 }
 

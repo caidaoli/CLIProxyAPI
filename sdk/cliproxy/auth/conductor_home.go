@@ -2,14 +2,13 @@ package auth
 
 import (
 	"bytes"
-	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"maps"
 	"net/http"
 	"net/url"
-	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -2008,23 +2007,23 @@ func (m *Manager) findAllAntigravityCreditsCandidateAuths(ctx context.Context, r
 		}
 		unknown = append(unknown, candidate)
 	}
-	byPriority := func(a, b creditsCandidateEntry) int {
-		if priority := cmp.Compare(authPriority(b.auth), authPriority(a.auth)); priority != 0 {
-			return priority
-		}
-		return strings.Compare(a.auth.ID, b.auth.ID)
-	}
-	slices.SortFunc(known, byPriority)
-	slices.SortFunc(unknown, byPriority)
+	sort.Slice(known, func(i, j int) bool {
+		return known[i].auth.ID < known[j].auth.ID
+	})
+	sort.Slice(unknown, func(i, j int) bool {
+		return unknown[i].auth.ID < unknown[j].auth.ID
+	})
 	ordered := append(known, unknown...)
 	if preferredAuthID != "" {
-		i := slices.IndexFunc(ordered, func(candidate creditsCandidateEntry) bool {
-			return candidate.auth.ID == preferredAuthID
-		})
-		if i > 0 {
-			preferred := ordered[i]
-			ordered = slices.Delete(ordered, i, i+1)
-			ordered = slices.Insert(ordered, 0, preferred)
+		for i := range ordered {
+			if ordered[i].auth.ID == preferredAuthID {
+				if i > 0 {
+					preferred := ordered[i]
+					copy(ordered[1:i+1], ordered[0:i])
+					ordered[0] = preferred
+				}
+				break
+			}
 		}
 	}
 	return ordered, nil

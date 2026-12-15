@@ -134,7 +134,7 @@ func (h *Handler) APICall(c *gin.Context) {
 		return
 	}
 
-	response, callErr := h.executeAPICall(c.Request.Context(), body)
+	response, callErr := h.executeAPICall(c.Request.Context(), body, c.GetBool(ConfigV8ContextKey))
 	if callErr != nil {
 		c.JSON(callErr.status, gin.H{"error": callErr.message})
 		return
@@ -186,7 +186,7 @@ func (h *Handler) APICallBatch(c *gin.Context) {
 			defer workers.Done()
 			for index := range jobs {
 				request := body.Requests[index]
-				response, callErr := h.executeAPICall(requestContext, request)
+				response, callErr := h.executeAPICall(requestContext, request, false)
 				response.ID = request.ID
 				if callErr != nil {
 					response.Error = callErr.message
@@ -205,7 +205,7 @@ func (h *Handler) APICallBatch(c *gin.Context) {
 	c.JSON(http.StatusOK, apiCallBatchResponse{Results: results})
 }
 
-func (h *Handler) executeAPICall(ctx context.Context, body apiCallRequest) (apiCallResponse, *apiCallExecutionError) {
+func (h *Handler) executeAPICall(ctx context.Context, body apiCallRequest, v8 bool) (apiCallResponse, *apiCallExecutionError) {
 	fail := func(status int, message string) (apiCallResponse, *apiCallExecutionError) {
 		return apiCallResponse{}, &apiCallExecutionError{status: status, message: message}
 	}
@@ -233,6 +233,11 @@ func (h *Handler) executeAPICall(ctx context.Context, body apiCallRequest) (apiC
 
 	authIndex := firstNonEmptyString(body.AuthIndexSnake, body.AuthIndexCamel, body.AuthIndexPascal)
 	auth := h.authByIndex(authIndex)
+	var useProviderExecutor bool
+	if auth != nil {
+		provider := strings.TrimSpace(auth.Provider)
+		useProviderExecutor = !strings.EqualFold(provider, "antigravity") && !(v8 && strings.EqualFold(provider, "claude"))
+	}
 
 	reqHeaders := make(map[string]string, len(body.Header))
 	for key, value := range body.Header {
@@ -253,10 +258,10 @@ func (h *Handler) executeAPICall(ctx context.Context, body apiCallRequest) (apiC
 			if tokenErr != nil {
 				return &apiCallExecutionError{status: http.StatusBadRequest, message: "auth token refresh failed"}
 			}
-			if auth == nil {
-				if authIndex != "" {
-					return &apiCallExecutionError{status: http.StatusBadRequest, message: "auth credential not found for auth_index"}
-				}
+			if auth == nil && authIndex != "" {
+				return &apiCallExecutionError{status: http.StatusBadRequest, message: "auth credential not found for auth_index"}
+			}
+			if !useProviderExecutor {
 				return &apiCallExecutionError{status: http.StatusBadRequest, message: "auth token not found"}
 			}
 			// Base-URL-only API keys have no bearer token; their executor omits stale auth headers.
@@ -319,7 +324,7 @@ func (h *Handler) executeAPICall(ctx context.Context, body apiCallRequest) (apiC
 
 	var resp *http.Response
 	var errDo error
-	if auth != nil && h != nil && h.authManager != nil {
+	if useProviderExecutor && h.authManager != nil {
 		requestAuth := auth
 		if requestProxyURL != "" {
 			// Keep the request-scoped proxy off the shared credential.
@@ -777,8 +782,6 @@ func (h *Handler) refreshAntigravityOAuthAccessToken(ctx context.Context, auth *
 		if committed.AuthKind() == coreauth.AuthKindAPIKey {
 			return "", fmt.Errorf("antigravity credential switched to apikey during oauth token refresh")
 		}
-		*auth = *committed
-		return coreauth.AntigravityAccessToken(auth), nil
 	}
 
 	return strings.TrimSpace(tokenResp.AccessToken), nil

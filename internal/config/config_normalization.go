@@ -575,8 +575,8 @@ func (cfg AntigravityConfig) Validate() error {
 		}
 	}
 	if raw := strings.TrimSpace(cfg.ConnectionPool.IdleConnTimeout); raw != "" {
-		if _, errParse := time.ParseDuration(raw); errParse != nil {
-			return fmt.Errorf("invalid %sconnection-pool.idle-conn-timeout %q: expected a Go duration", prefix, raw)
+		if idle, errParse := time.ParseDuration(raw); errParse != nil || idle <= 0 {
+			return fmt.Errorf("invalid %sconnection-pool.idle-conn-timeout %q: expected a positive Go duration", prefix, raw)
 		}
 	}
 	return ValidateAntigravityAICodeEndpointMode(cfg.AICodeEndpointMode)

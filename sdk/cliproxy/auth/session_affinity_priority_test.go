@@ -638,6 +638,55 @@ func (e scriptedFailoverExecutor) CountTokens(_ context.Context, _ *Auth, _ clip
 	return cliproxyexecutor.Response{}, nil
 }
 
+func TestClaudeSessionRetryRebinds(t *testing.T) {
+	const model = "claude-session-retry-model"
+	const first, second = "claude-session-retry-a", "claude-session-retry-b"
+	opts := cliproxyexecutor.Options{Headers: http.Header{"X-Session-Id": {"claude-session-retry"}}}
+	t.Run("single provider", func(t *testing.T) {
+		selector := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{Fallback: &FillFirstSelector{}, RebindOn: SessionAffinityRebindOnAny})
+		t.Cleanup(selector.Stop)
+		manager := NewManager(nil, selector, nil)
+		manager.RegisterExecutor(scriptedFailoverExecutor{provider: "claude"})
+		registerRetryRoundLocalAuths(t, manager, "claude", model, map[string]int{first: 0, second: 0})
+
+		for i, want := range []string{first, second, second} {
+			var tried map[string]struct{}
+			if i == 1 {
+				tried = map[string]struct{}{first: {}}
+			}
+			got, err := manager.SelectAuthExcluding(t.Context(), "claude", model, opts, tried)
+			if err != nil || got == nil || got.ID != want {
+				t.Fatalf("selection %d = %v, err = %v, want %s", i, got, err, want)
+			}
+		}
+	})
+	t.Run("mixed providers", func(t *testing.T) {
+		selector := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{Fallback: &FillFirstSelector{}, RebindOn: SessionAffinityRebindOnAny})
+		t.Cleanup(selector.Stop)
+		manager := NewManager(nil, selector, nil)
+		manager.RegisterExecutor(scriptedFailoverExecutor{provider: "gemini"})
+		registerRetryRoundLocalAuths(t, manager, "claude", model, map[string]int{first: 0})
+		registerRetryRoundLocalAuths(t, manager, "gemini", model, map[string]int{second: 0})
+		failFirst := false
+		manager.RegisterExecutor(scriptedFailoverExecutor{
+			provider: "claude",
+			execute: func(_ context.Context, auth *Auth, _ cliproxyexecutor.Request, _ cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
+				if failFirst {
+					return cliproxyexecutor.Response{}, &Error{Message: "connection reset by peer"}
+				}
+				return cliproxyexecutor.Response{Payload: []byte(auth.ID)}, nil
+			},
+		})
+		for i, want := range []string{first, second, second} {
+			failFirst = i == 1
+			got, err := manager.Execute(t.Context(), []string{"claude", "gemini"}, cliproxyexecutor.Request{Model: model}, opts)
+			if err != nil || string(got.Payload) != want {
+				t.Fatalf("request %d = %q, err = %v, want %s", i, got.Payload, err, want)
+			}
+		}
+	})
+}
+
 func TestManagerExecuteAndStreamRebindOnQuotaEndToEnd(t *testing.T) {
 	for _, disableCooling := range []bool{false, true} {
 		name := "cooling_enabled"

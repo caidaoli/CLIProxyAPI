@@ -112,7 +112,8 @@ func TestManager_RefreshAuth_HandlesBlankAccessTokenByProviderLifecycle(t *testi
 		wantError     bool
 		wantRefreshed bool
 	}{
-		{provider: "claude", wantToken: "working-access-token", wantError: true},
+		{provider: "gemini", wantToken: "working-access-token", wantError: true},
+		{provider: "claude", wantRefreshed: true},
 		{provider: "xai", wantRefreshed: true},
 		{provider: "antigravity", wantRefreshed: true},
 	} {

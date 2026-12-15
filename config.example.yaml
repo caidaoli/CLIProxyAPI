@@ -1160,6 +1160,7 @@ oauth:
   auth-load-workers: 16
 
   # Delete credentials after a 401 or a permanently invalid OAuth refresh grant.
+  # Claude and xAI OAuth credentials are exempt. Antigravity only applies this to request 401s.
   # When false, terminal refresh failures remain stored but leave the refresh schedule.
   delete-unauthorized-auth: false
 

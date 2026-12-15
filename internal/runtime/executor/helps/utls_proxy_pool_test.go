@@ -14,7 +14,6 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 )
 
@@ -50,9 +49,10 @@ func TestUtlsFallbackProxyConnectionPool(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			// The fork already reuses its per-auth/proxy fallback chain when
-			// pooling is disabled; opting in must preserve connection reuse.
-			want := int32(1)
+			want := int32(2)
+			if enabled {
+				want = 1
+			}
 			if got := connections.Load(); got != want {
 				t.Fatalf("connections = %d, want %d", got, want)
 			}
@@ -288,60 +288,4 @@ func TestUtlsLazyPoolsDoNotEvictUsedPool(t *testing.T) {
 	if got := opened.Load(); got != keys {
 		t.Fatalf("connections = %d, want %d (second round must reuse every key's pool)", got, keys)
 	}
-}
-
-func TestUtlsFallbackPoolHonorsReloadedSnapshot(t *testing.T) {
-	ResetProxyTransports()
-	t.Cleanup(ResetProxyTransports)
-	publisher := RegisterProxyPoolPublisher()
-	t.Cleanup(func() { RetireProxyPoolPublisher(publisher) })
-	var connections atomic.Int32
-	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = w.Write([]byte("ok"))
-	}))
-	server.Config.ConnState = func(_ net.Conn, state http.ConnState) {
-		if state == http.StateNew {
-			connections.Add(1)
-		}
-	}
-	server.Start()
-	defer server.Close()
-	auth := poolOptInAuth("utls-reload")
-	auth.ProxyURL = "direct"
-	old := &config.Config{}
-	AdvanceProxyPoolGeneration(publisher, old)
-	send := func(client *http.Client, want int32) {
-		t.Helper()
-		resp, err := client.Get(server.URL)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err = io.Copy(io.Discard, resp.Body); err != nil {
-			t.Fatal(err)
-		}
-		if err = resp.Body.Close(); err != nil {
-			t.Fatal(err)
-		}
-		if got := connections.Load(); got != want {
-			t.Fatalf("connections = %d, want %d", got, want)
-		}
-	}
-	send(NewUtlsHTTPClient(t.Context(), old, auth, 0), 1)
-	// Capture a client before publication, but defer its first request until
-	// after reload. Its lazy factory must not resurrect the retired pool.
-	stale := NewUtlsHTTPClient(t.Context(), old, auth, 0)
-	next := old.CloneForRuntime()
-	AdvanceProxyPoolGeneration(publisher, next)
-	send(NewUtlsHTTPClient(t.Context(), next, auth, 0), 2)
-	send(stale, 3)
-	send(stale, 4)
-	send(NewUtlsHTTPClient(t.Context(), next, auth, 0), 4)
-
-	// A changed credential override must also take effect despite the shared
-	// protected transport cache holding the same auth ID and proxy.
-	zero := 0
-	changed := auth.Clone()
-	changed.ProxyConnectionPool = &cliproxyauth.ProxyConnectionPoolOverride{MaxIdleConnsPerHost: &zero}
-	send(NewUtlsHTTPClient(t.Context(), next, changed, 0), 5)
-	send(NewUtlsHTTPClient(t.Context(), next, changed, 0), 6)
 }

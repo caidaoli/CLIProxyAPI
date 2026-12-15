@@ -36,15 +36,11 @@ func TestAntigravityCatalogDurationConfiguration(t *testing.T) {
 	for _, timeout := range []string{"0s", "-1s"} {
 		t.Run("idle-conn-timeout="+timeout, func(t *testing.T) {
 			raw := []byte(prefix + "      connection-pool:\n        enabled: true\n        idle-conn-timeout: '" + timeout + "'\n")
-			if errValidate := ValidateV8Config(raw); errValidate != nil {
-				t.Fatalf("ValidateV8Config() error = %v", errValidate)
+			if errValidate := ValidateV8Config(raw); errValidate == nil || !strings.Contains(errValidate.Error(), "idle-conn-timeout") {
+				t.Fatalf("ValidateV8Config() error = %v, want invalid idle-conn-timeout", errValidate)
 			}
-			cfg, errParse := ParseConfigBytes(raw)
-			if errParse != nil {
-				t.Fatalf("ParseConfigBytes() error = %v", errParse)
-			}
-			if got := cfg.Antigravity.ConnectionPool.IdleConnTimeout; got != timeout {
-				t.Fatalf("idle-conn-timeout = %q, want %q", got, timeout)
+			if _, errParse := ParseConfigBytes(raw); errParse == nil || !strings.Contains(errParse.Error(), "idle-conn-timeout") {
+				t.Fatalf("ParseConfigBytes() error = %v, want invalid idle-conn-timeout", errParse)
 			}
 		})
 	}

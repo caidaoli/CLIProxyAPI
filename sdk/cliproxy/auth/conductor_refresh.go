@@ -2585,7 +2585,7 @@ func (m *Manager) recordRefreshFailure(ctx context.Context, id string, base *Aut
 	deleteTerminal := deleteUnauthorizedAuth.Load() && !usesUpstreamRefreshLifecycle(base) &&
 		(!base.HasValidAccessToken(now) || baseAccessRejected) && !codex.IsRefreshOutcomeUnknown(err) &&
 		(isTerminalRefreshError(base, err) || isPermanentRefreshAuthError(err)) &&
-		!isClaudeAccountOnHoldRefreshError(base, err) && !isTOSViolationResultError(sanitizeRenewalError(base, err))
+		!isTOSViolationResultError(sanitizeRenewalError(base, err))
 	if deleteTerminal {
 		unlockLifecycle := m.lockAuthLifecycle(id)
 		defer unlockLifecycle()
@@ -2691,6 +2691,8 @@ func ApplyCredentialRefreshFailure(current *Auth, err error, now time.Time, opts
 	case isAntigravityProvider(current.Provider):
 		unauthorized = statusCodeFromError(err) == http.StatusUnauthorized
 		invalidGrant = invalidGrant && decision.Terminal
+		refreshErr = refreshErrorFromError(err, false)
+	case isClaudeProvider(current.Provider):
 		refreshErr = refreshErrorFromError(err, false)
 	default:
 		decision.Terminal = decision.Terminal || isPermanentRefreshAuthError(err)

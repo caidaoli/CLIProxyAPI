@@ -3563,7 +3563,7 @@ func (m *Manager) shouldDeleteUnauthorizedAuth(result Result) bool {
 	m.mu.RLock()
 	auth := m.auths[result.AuthID]
 	m.mu.RUnlock()
-	return !usesUpstreamXAIOAuthLifecycle(auth)
+	return auth != nil && !isClaudeProvider(auth.Provider) && !usesUpstreamXAIOAuthLifecycle(auth)
 }
 
 func (m *Manager) lockAuthLifecycle(authID string) func() {
@@ -4812,7 +4812,7 @@ func usesUpstreamXAIOAuthLifecycle(auth *Auth) bool {
 }
 
 func usesUpstreamRefreshLifecycle(auth *Auth) bool {
-	return auth != nil && (isAntigravityProvider(auth.Provider) || usesUpstreamXAIOAuthLifecycle(auth))
+	return auth != nil && (isClaudeProvider(auth.Provider) || isAntigravityProvider(auth.Provider) || usesUpstreamXAIOAuthLifecycle(auth))
 }
 
 func upstreamRefreshErrorFromError(err error) *Error {
