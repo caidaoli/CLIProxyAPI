@@ -177,6 +177,35 @@ func TestSaveConfigPreserveComments_PointerBoolExplicitFalse_ExistingEntriesAndR
 	}
 }
 
+func TestSaveConfigPreserveComments_DisablesCodexVideo(t *testing.T) {
+	configPath := filepath.Join(t.TempDir(), "config.yaml")
+	const initialYAML = "config-version: 8\nmultimedia:\n  codex-video: true\n"
+	if errWrite := os.WriteFile(configPath, []byte(initialYAML), 0o600); errWrite != nil {
+		t.Fatalf("os.WriteFile() error = %v", errWrite)
+	}
+
+	cfg, errLoad := LoadConfigOptional(configPath, false)
+	if errLoad != nil {
+		t.Fatalf("LoadConfigOptional() error = %v", errLoad)
+	}
+	if !cfg.CodexVideo {
+		t.Fatal("loaded CodexVideo = false, want true")
+	}
+
+	cfg.CodexVideo = false
+	if errSave := SaveConfigPreserveComments(configPath, cfg); errSave != nil {
+		t.Fatalf("SaveConfigPreserveComments() error = %v", errSave)
+	}
+
+	loaded, errReload := LoadConfigOptional(configPath, false)
+	if errReload != nil {
+		t.Fatalf("LoadConfigOptional() after saving error = %v", errReload)
+	}
+	if loaded.CodexVideo {
+		t.Fatal("reloaded CodexVideo = true, want false")
+	}
+}
+
 func TestSaveConfigPreserveComments_PointerBoolExplicitFalse_V8Layout(t *testing.T) {
 	configPath := filepath.Join(t.TempDir(), "config.yaml")
 	initialYAML := "config-version: 8\nserver:\n  port: 8317\n"

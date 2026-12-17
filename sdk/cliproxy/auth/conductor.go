@@ -114,6 +114,9 @@ type Result struct {
 	// success reconciliation) without counting a second upstream execution or
 	// emitting a duplicate OnResult hook.
 	stateOnly bool
+	// startedAt records when the upstream attempt started so Windows Modern
+	// Standby readiness only counts remote requests initiated after standby entry.
+	startedAt time.Time
 	// AccessToken captures the active access token under which the request was executed.
 	AccessToken string
 	// RefreshToken captures the refresh credential associated with the request,
@@ -156,6 +159,22 @@ type PluginSchedulerAcrossPriorities interface {
 type PluginSchedulerContinuity interface {
 	HasSchedulerContinuity() bool
 	EvaluateSchedulerContinuity(context.Context, pluginapi.SchedulerContinuityRequest) (pluginapi.SchedulerContinuityResponse, bool, error)
+}
+
+// PluginSessionBindingAdvisor is an optional interface implemented by plugin hosts
+// that advise native session affinity when creating or replacing a binding without
+// taking over full scheduling.
+type PluginSessionBindingAdvisor interface {
+	HasSessionBindingAdvisor() bool
+	AdviseSessionBinding(context.Context, pluginapi.SchedulerPickRequest) (pluginapi.SchedulerPickResponse, bool, error)
+}
+
+// PluginSessionBindingOutcomeAdvisor is an optional extension of PluginSessionBindingAdvisor
+// implemented by plugin hosts that can receive a best-effort terminal outcome notification
+// for the originating advisor instance that returned a validated recommendation.
+type PluginSessionBindingOutcomeAdvisor interface {
+	PluginSessionBindingAdvisor
+	AdviseSessionBindingWithOutcome(context.Context, pluginapi.SchedulerPickRequest) (pluginapi.SchedulerPickResponse, bool, func(result string, selectionID string), error)
 }
 
 type pluginSchedulerState interface {
@@ -294,6 +313,8 @@ type Manager struct {
 	refreshLoop   *authAutoRefreshLoop
 	// refreshJobs retains queued and running jobs across loop restarts under m.mu.
 	refreshJobs map[string]*authRefreshJob
+	// deferredRefreshLog deduplicates visible refresh deferral logs per credential under m.mu.
+	deferredRefreshLog map[string]deferredRefreshLogEntry
 	// autoRefreshInFlight counts auto-refresh workers still refreshing or persisting under m.mu.
 	autoRefreshInFlight int
 	autoRefreshIdleCh   chan struct{}
