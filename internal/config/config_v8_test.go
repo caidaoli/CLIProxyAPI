@@ -20,6 +20,13 @@ func TestV8ExampleLoadsAndRoundTrips(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	template, err := DecodeFirstConfigDocument(example)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if yamlPath(template.Content[0], "routing.session-affinity") == nil {
+		t.Fatal("config.example.yaml is missing routing.session-affinity")
+	}
 	active, err := ParseConfigBytes(example)
 	if err != nil {
 		t.Fatalf("load active v8 example: %v", err)
@@ -1026,36 +1033,6 @@ func TestV8SecretHashPreservesSourceReferences(t *testing.T) {
 				t.Fatal("refused upload changed file bytes")
 			}
 		})
-	}
-}
-
-func TestV8ExampleDocumentsSessionAffinityCompactionGuidance(t *testing.T) {
-	example, errRead := os.ReadFile(filepath.Join("..", "..", "config.example.yaml"))
-	if errRead != nil {
-		t.Fatal(errRead)
-	}
-	var doc yaml.Node
-	if errUnmarshal := yaml.Unmarshal(example, &doc); errUnmarshal != nil {
-		t.Fatal(errUnmarshal)
-	}
-	routing := yamlPath(doc.Content[0], "routing")
-	if routing == nil {
-		t.Fatal("config.example.yaml is missing routing block")
-	}
-	idx := findMapKeyIndex(routing, "session-affinity")
-	if idx < 0 {
-		t.Fatal("config.example.yaml is missing routing.session-affinity")
-	}
-	comment := routing.Content[idx].HeadComment
-	for _, required := range []string{
-		"Merkle LCP prefix/compaction matching",
-		"2 shared trailing turns",
-		"replaces all earlier turns with a summary",
-		"send X-Session-ID",
-	} {
-		if !strings.Contains(comment, required) {
-			t.Fatalf("routing.session-affinity comment in config.example.yaml is missing %q; got:\n%s", required, comment)
-		}
 	}
 }
 

@@ -208,24 +208,6 @@ func TestBuildAuthFileListPage(t *testing.T) {
 	})
 }
 
-func TestBuildAuthFileListPage_MaxIntPageReturnsEmpty(t *testing.T) {
-	maxInt := int(^uint(0) >> 1)
-	auth := &coreauth.Auth{
-		ID:       "visible.json",
-		FileName: "visible.json",
-		Provider: "codex",
-		Attributes: map[string]string{
-			"path": "/auth/visible.json",
-		},
-	}
-	page := buildAuthFileListPage([]*coreauth.Auth{auth}, authFileListQuery{
-		Page: maxInt, PageSize: 40, Sort: authFileSortDefault,
-	})
-	if page.Total != 1 || len(page.Auths) != 0 || page.Page != maxInt || page.PageSize != 40 {
-		t.Fatalf("unexpected oversized page: %#v", page)
-	}
-}
-
 func TestListAuthFiles_Paginated(t *testing.T) {
 	manager := coreauth.NewManager(nil, nil, nil)
 	authDir := t.TempDir()

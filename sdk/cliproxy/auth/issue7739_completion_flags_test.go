@@ -99,7 +99,7 @@ func TestIssue7739_JSONObjectCompletionFlags_GeminiFailureFinishReasons(t *testi
 
 	for _, reason := range reasons {
 		t.Run("top_level/"+reason, func(t *testing.T) {
-			payload := []byte(`{"candidates":[{"finishReason":"` + reason + `"}]}`)
+			payload := []byte(`{"candidates":[{"content":{"role":"model","parts":[]},"finishReason":"` + reason + `"}]}`)
 			completed, incomplete := jsonObjectCompletionFlags(payload)
 			if completed || !incomplete {
 				t.Fatalf("jsonObjectCompletionFlags(%s) = (completed=%v, incomplete=%v), want (false, true)", reason, completed, incomplete)

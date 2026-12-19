@@ -170,6 +170,9 @@ func TestClaudeExecutorUpstreamCompressionAllPaths(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			var recorded []claudeRecordedRequest
 			transport := roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+				if len(req.Header["anthropic-version"]) == 0 || req.Header["Anthropic-Version"] != nil {
+					t.Error("expected lowercase anthropic-version on the upstream request")
+				}
 				wire, errRead := io.ReadAll(req.Body)
 				if errRead != nil {
 					t.Fatal(errRead)

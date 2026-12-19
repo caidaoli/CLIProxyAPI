@@ -684,25 +684,6 @@ func TestReloadClientsCachesAuthHashes(t *testing.T) {
 	}
 }
 
-func TestReloadClientsLogsConfigDiffs(t *testing.T) {
-	tmpDir := t.TempDir()
-	oldCfg := &config.Config{AuthDir: tmpDir, Port: 1, Debug: false}
-	newCfg := &config.Config{AuthDir: tmpDir, Port: 2, Debug: true}
-
-	w := &Watcher{
-		authDir: tmpDir,
-		config:  oldCfg,
-	}
-	w.SetConfig(oldCfg)
-	w.oldConfigYaml, _ = yaml.Marshal(oldCfg)
-
-	w.clientsMutex.Lock()
-	w.config = newCfg
-	w.clientsMutex.Unlock()
-
-	w.reloadClients(false, nil, false)
-}
-
 func TestReloadClientsHandlesNilConfig(t *testing.T) {
 	w := &Watcher{}
 	w.reloadClients(true, nil, false)

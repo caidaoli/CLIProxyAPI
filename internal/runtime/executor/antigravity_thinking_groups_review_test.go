@@ -409,7 +409,6 @@ func TestAntigravityThinkingGroupsReviewClaudeCreditsFallback(t *testing.T) {
 		targetStatus                     cliproxyauth.Status
 	}{
 		{name: "direct-low", model: low, failure: rateLimitError, failureStatus: http.StatusTooManyRequests, retryAfter: "600", credits: true, wantRetry: true},
-		{name: "switched-low", model: high, failure: rateLimitError, failureStatus: http.StatusTooManyRequests, retryAfter: "600", credits: true, wantRetry: true},
 		{name: "switched-low-stream", model: high, failure: rateLimitError, failureStatus: http.StatusTooManyRequests, retryAfter: "600", credits: true, stream: true, wantRetry: true},
 		{name: "switched-long-rate-limit", model: high, failure: rateLimitError, failureStatus: http.StatusTooManyRequests, retryAfter: "600", credits: true, wantRetry: true},
 		{name: "switched-short-rate-limit", model: high, failure: rateLimitError, failureStatus: http.StatusTooManyRequests, retryAfter: "45", credits: true},

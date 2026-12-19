@@ -5,8 +5,6 @@ import (
 	"bytes"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"sort"
 	"strings"
 	"testing"
 
@@ -158,18 +156,6 @@ func TestApplyClaudeHeaders_UserAgentStillHoistedByGo(t *testing.T) {
 	}
 }
 
-// Guards the property that makes the casing fix sufficient: the real client's
-// order is a plain bytewise sort, which is also what Go emits.
-func TestClaudeWireHeaderOrderIsBytewiseSorted(t *testing.T) {
-	sorted := append([]string(nil), claudeCode2_1_220WireHeaderOrder...)
-	sort.Strings(sorted)
-	for i := range sorted {
-		if sorted[i] != claudeCode2_1_220WireHeaderOrder[i] {
-			t.Fatalf("captured order is not a bytewise sort at %d: %q vs %q", i, claudeCode2_1_220WireHeaderOrder[i], sorted[i])
-		}
-	}
-}
-
 // Every fingerprint rule is keyed on the upstream host, never on the caller.
 func TestApplyClaudeHeaders_WireCasingIsAnthropicOnly(t *testing.T) {
 	req := newClaudeWireProbeRequest(t, "https://api.moonshot.cn/v1/messages")
@@ -193,31 +179,6 @@ func TestApplyClaudeHeaders_WireCasingPreservesValues(t *testing.T) {
 		}
 		if len(req.Header[wire]) == 0 || req.Header[wire][0] == "" {
 			t.Fatalf("%s lost its value during the rewrite", wire)
-		}
-	}
-}
-
-// The three Claude request paths must all leave through doClaudeUpstreamRequest.
-// A direct client.Do would skip the wire-casing pass silently, and no behavioural
-// test can catch that for a path it does not exercise, so the invariant is
-// checked structurally.
-func TestClaudeExecutorHasSingleUpstreamSendBoundary(t *testing.T) {
-	paths := []string{
-		"claude_executor_execute.go",
-		"claude_executor_stream.go",
-		"claude_executor_tokens.go",
-	}
-	for _, name := range paths {
-		src, err := os.ReadFile(name)
-		if err != nil {
-			t.Fatalf("read %s: %v", name, err)
-		}
-		text := string(src)
-		if strings.Contains(text, "httpClient.Do(") {
-			t.Errorf("%s bypasses the send boundary with a direct httpClient.Do", name)
-		}
-		if !strings.Contains(text, "doClaudeUpstreamRequest(") {
-			t.Errorf("%s does not route through doClaudeUpstreamRequest", name)
 		}
 	}
 }

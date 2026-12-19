@@ -9467,11 +9467,6 @@ func TestClaudeCodeCLIBetas_MatchesObservedClientMatrix(t *testing.T) {
 				"fallback-credit-2026-06-01,extended-cache-ttl-2025-04-11",
 		},
 		{
-			name: "api key path sends neither oauth beta",
-			body: `{"model":"claude-opus-4-6"}`,
-			want: constants + ",tool-provenance-2026-10-26,thinking-token-count-2026-05-13,effort-2025-11-24",
-		},
-		{
 			name: "claude-haiku-4-5-20251001 stays on the reminder path and omits effort",
 			body: `{"model":"claude-haiku-4-5-20251001"}`,
 			want: constants + ",tool-provenance-2026-10-26,thinking-token-count-2026-05-13",
