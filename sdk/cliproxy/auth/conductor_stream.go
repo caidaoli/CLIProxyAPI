@@ -17,6 +17,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/codex"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	coreusage "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
+	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 )
 
 func discardStreamChunks(ch <-chan cliproxyexecutor.StreamChunk) {
@@ -291,7 +292,7 @@ func (m *Manager) recordCanceledUpstreamCooldown(ctx context.Context, auth *Auth
 func (m *Manager) recordCanceledUpstreamError(ctx context.Context, auth *Auth, provider, resultModel, routeModel string, opts cliproxyexecutor.Options, err error, ephemeral bool, executionSeq uint64, stateOnly bool) {
 	retryAfter := retryAfterFromError(err)
 	action, okAction := matchRequestScopedErrorAction(auth, err, m.requestScopedErrorConfig(ctx))
-	result := Result{AuthID: auth.ID, Provider: provider, Model: resultModel, RouteModel: routeModel, Success: false, Error: resultErrorFromError(err), Options: opts, RetryAfter: retryAfter, AccessToken: authAccessTokenForRequest(ctx, auth), CredentialVersion: auth.CredentialVersion, RegistrationEpoch: auth.RegistrationEpoch, ExecutionSeq: executionSeq, stateOnly: stateOnly}
+	result := Result{AuthID: auth.ID, AccountID: auth.ConfiguredAccountID(), accountIDCaptured: true, Provider: provider, Model: resultModel, RouteModel: routeModel, Success: false, Error: resultErrorFromError(err), Options: opts, RetryAfter: retryAfter, AccessToken: authAccessTokenForRequest(ctx, auth), CredentialVersion: auth.CredentialVersion, RegistrationEpoch: auth.RegistrationEpoch, ExecutionSeq: executionSeq, stateOnly: stateOnly}
 	result.CredentialScope = isCredentialScopedError(err)
 	applyRequestScopedActionToResult(err, action, okAction, &result)
 	m.recordExecutionResult(ctx, result, auth, ephemeral)
@@ -382,6 +383,15 @@ func (m *Manager) wrapStreamResultWithCancel(ctx context.Context, auth *Auth, pr
 func (m *Manager) wrapStreamResultWithCancelAndAuthResolver(ctx context.Context, resolveAuth func() *Auth, provider, resultModel, routeModel string, headers http.Header, buffered []cliproxyexecutor.StreamChunk, remaining <-chan cliproxyexecutor.StreamChunk, aliasResult OAuthModelAliasResult, ephemeralResult bool, opts cliproxyexecutor.Options, executionSeq uint64, attemptStart time.Time, cancelAttempt context.CancelFunc) *cliproxyexecutor.StreamResult {
 	// Snapshot Codex client detection before the stream goroutine starts.
 	ctx = m.withCodexClientRequest(ctx, isOpenAIImageExecutionOptions(opts), false, opts.Headers)
+	// Only trim this handoff copy. The caller still owns the full request for
+	// bootstrap retries, and affinity, Home and SDK consumers may need it at EOF.
+	if provider == "codex" && opts.SourceFormat == sdktranslator.FormatOpenAIResponse && !ephemeralResult &&
+		len(opts.OriginalRequest) > 0 && isBuiltInSelector(m.Selector()) && m.ResultPolicy() == nil {
+		if snapshot := m.hook.snapshotWithoutOriginal(); snapshot != nil {
+			ctx = context.WithValue(ctx, streamResultSnapshotKey{}, snapshot)
+			opts.OriginalRequest = nil
+		}
+	}
 	out := make(chan cliproxyexecutor.StreamChunk)
 	streamStart := time.Now()
 	if attemptStart.IsZero() {
@@ -405,7 +415,7 @@ func (m *Manager) wrapStreamResultWithCancelAndAuthResolver(ctx context.Context,
 				recordCtx = context.WithoutCancel(recordCtx)
 			}
 			active := resolveAuth()
-			m.recordExecutionResult(recordCtx, Result{AuthID: active.ID, Provider: provider, Model: resultModel, RouteModel: routeModel, Success: true, CompletedResponse: sawCompleted && !sawIncomplete, Options: opts, startedAt: attemptStart, AccessToken: authAccessTokenForRequest(ctx, active), CredentialVersion: active.CredentialVersion, RegistrationEpoch: active.RegistrationEpoch, ExecutionSeq: executionSeq}, active, ephemeralResult)
+			m.recordExecutionResult(recordCtx, Result{AuthID: active.ID, AccountID: active.ConfiguredAccountID(), accountIDCaptured: true, Provider: provider, Model: resultModel, RouteModel: routeModel, Success: true, CompletedResponse: sawCompleted && !sawIncomplete, Options: opts, startedAt: attemptStart, AccessToken: authAccessTokenForRequest(ctx, active), CredentialVersion: active.CredentialVersion, RegistrationEpoch: active.RegistrationEpoch, ExecutionSeq: executionSeq}, active, ephemeralResult)
 			close(successRecorded)
 		}
 		defer func() {
@@ -453,7 +463,7 @@ func (m *Manager) wrapStreamResultWithCancelAndAuthResolver(ctx context.Context,
 				warnLogUpstreamFailure(ctx, entry, provider, resultModel, active, time.Since(streamStart), chunk.Err)
 				rerr := resultErrorFromError(chunk.Err)
 				action, okAction := matchRequestScopedErrorAction(active, chunk.Err, m.requestScopedErrorConfig(ctx))
-				result := Result{AuthID: active.ID, Provider: provider, Model: resultModel, RouteModel: routeModel, Success: false, Error: rerr, Options: opts, AccessToken: authAccessTokenForRequest(ctx, active), CredentialVersion: active.CredentialVersion, RegistrationEpoch: active.RegistrationEpoch, ExecutionSeq: executionSeq}
+				result := Result{AuthID: active.ID, AccountID: active.ConfiguredAccountID(), accountIDCaptured: true, Provider: provider, Model: resultModel, RouteModel: routeModel, Success: false, Error: rerr, Options: opts, AccessToken: authAccessTokenForRequest(ctx, active), CredentialVersion: active.CredentialVersion, RegistrationEpoch: active.RegistrationEpoch, ExecutionSeq: executionSeq}
 				result.RetryAfter = retryAfterFromError(chunk.Err)
 				result.CredentialScope = isCredentialScopedError(chunk.Err)
 				applyRequestScopedActionToResult(chunk.Err, action, okAction, &result)
@@ -1214,7 +1224,7 @@ func (m *Manager) executeStreamWithModelPoolAndAttemptHook(ctx context.Context, 
 			recordAntigravityAttemptedModelFromAttempt(ctx, execCtx, provider, auth.ID, resultModel, errStream)
 			rerr := resultErrorFromError(errStream)
 			action, okAction := matchRequestScopedErrorAction(auth, errStream, m.requestScopedErrorConfig(execCtx))
-			result := Result{AuthID: auth.ID, Provider: provider, Model: resultModel, RouteModel: routeModel, Success: false, Error: rerr, Options: execOpts, AccessToken: accessToken, CredentialVersion: auth.CredentialVersion, RegistrationEpoch: auth.RegistrationEpoch, ExecutionSeq: executionSeq}
+			result := Result{AuthID: auth.ID, AccountID: auth.ConfiguredAccountID(), accountIDCaptured: true, Provider: provider, Model: resultModel, RouteModel: routeModel, Success: false, Error: rerr, Options: execOpts, AccessToken: accessToken, CredentialVersion: auth.CredentialVersion, RegistrationEpoch: auth.RegistrationEpoch, ExecutionSeq: executionSeq}
 			result.RetryAfter = retryAfterFromError(errStream)
 			if isCredentialScopedError(errStream) {
 				result.CredentialScope = true
@@ -1344,7 +1354,7 @@ func (m *Manager) executeStreamWithModelPoolAndAttemptHook(ctx context.Context, 
 			action, okAction := matchRequestScopedErrorAction(auth, bootstrapErr, m.requestScopedErrorConfig(execCtx))
 			if okAction {
 				rerr := resultErrorFromError(bootstrapErr)
-				result := Result{AuthID: auth.ID, Provider: provider, Model: resultModel, RouteModel: routeModel, Success: false, Error: rerr, Options: execOpts, AccessToken: accessToken, CredentialVersion: auth.CredentialVersion, RegistrationEpoch: auth.RegistrationEpoch, ExecutionSeq: executionSeq}
+				result := Result{AuthID: auth.ID, AccountID: auth.ConfiguredAccountID(), accountIDCaptured: true, Provider: provider, Model: resultModel, RouteModel: routeModel, Success: false, Error: rerr, Options: execOpts, AccessToken: accessToken, CredentialVersion: auth.CredentialVersion, RegistrationEpoch: auth.RegistrationEpoch, ExecutionSeq: executionSeq}
 				result.RetryAfter = retryAfterFromError(bootstrapErr)
 				if isCredentialScopedError(bootstrapErr) {
 					result.CredentialScope = true
@@ -1385,7 +1395,7 @@ func (m *Manager) executeStreamWithModelPoolAndAttemptHook(ctx context.Context, 
 			}
 			if isTerminalRequestStopErrorForProvider(provider, bootstrapErr) || isTOSViolationErrorForProvider(provider, bootstrapErr) || (!isCredentialScopedError(bootstrapErr) && isRequestInvalidError(bootstrapErr)) || cliproxyexecutor.IsUpstreamWebsocketTurnError(bootstrapErr) {
 				rerr := resultErrorFromError(bootstrapErr)
-				result := Result{AuthID: auth.ID, Provider: provider, Model: resultModel, RouteModel: routeModel, Success: false, Error: rerr, Options: execOpts, AccessToken: accessToken, CredentialVersion: auth.CredentialVersion, RegistrationEpoch: auth.RegistrationEpoch, ExecutionSeq: executionSeq}
+				result := Result{AuthID: auth.ID, AccountID: auth.ConfiguredAccountID(), accountIDCaptured: true, Provider: provider, Model: resultModel, RouteModel: routeModel, Success: false, Error: rerr, Options: execOpts, AccessToken: accessToken, CredentialVersion: auth.CredentialVersion, RegistrationEpoch: auth.RegistrationEpoch, ExecutionSeq: executionSeq}
 				result.RetryAfter = retryAfterFromError(bootstrapErr)
 				if isCredentialScopedError(bootstrapErr) {
 					result.CredentialScope = true
@@ -1402,7 +1412,7 @@ func (m *Manager) executeStreamWithModelPoolAndAttemptHook(ctx context.Context, 
 			}
 			if idx < len(execModels)-1 {
 				rerr := resultErrorFromError(bootstrapErr)
-				result := Result{AuthID: auth.ID, Provider: provider, Model: resultModel, RouteModel: routeModel, Success: false, Error: rerr, Options: execOpts, AccessToken: accessToken, CredentialVersion: auth.CredentialVersion, RegistrationEpoch: auth.RegistrationEpoch, ExecutionSeq: executionSeq}
+				result := Result{AuthID: auth.ID, AccountID: auth.ConfiguredAccountID(), accountIDCaptured: true, Provider: provider, Model: resultModel, RouteModel: routeModel, Success: false, Error: rerr, Options: execOpts, AccessToken: accessToken, CredentialVersion: auth.CredentialVersion, RegistrationEpoch: auth.RegistrationEpoch, ExecutionSeq: executionSeq}
 				result.RetryAfter = retryAfterFromError(bootstrapErr)
 				if isCredentialScopedError(bootstrapErr) {
 					result.CredentialScope = true
@@ -1419,7 +1429,7 @@ func (m *Manager) executeStreamWithModelPoolAndAttemptHook(ctx context.Context, 
 				continue
 			}
 			rerr := resultErrorFromError(bootstrapErr)
-			result := Result{AuthID: auth.ID, Provider: provider, Model: resultModel, RouteModel: routeModel, Success: false, Error: rerr, Options: execOpts, AccessToken: accessToken, CredentialVersion: auth.CredentialVersion, RegistrationEpoch: auth.RegistrationEpoch, ExecutionSeq: executionSeq}
+			result := Result{AuthID: auth.ID, AccountID: auth.ConfiguredAccountID(), accountIDCaptured: true, Provider: provider, Model: resultModel, RouteModel: routeModel, Success: false, Error: rerr, Options: execOpts, AccessToken: accessToken, CredentialVersion: auth.CredentialVersion, RegistrationEpoch: auth.RegistrationEpoch, ExecutionSeq: executionSeq}
 			result.RetryAfter = retryAfterFromError(bootstrapErr)
 			if isCredentialScopedError(bootstrapErr) {
 				result.CredentialScope = true
@@ -1449,7 +1459,7 @@ func (m *Manager) executeStreamWithModelPoolAndAttemptHook(ctx context.Context, 
 				syncPreferredUpstreamError(&upstreamErr, preRefreshStreamErr)
 			}
 			warnLogUpstreamFailure(execCtx, entry, provider, execModel, auth, time.Since(startStream), emptyErr)
-			result := Result{AuthID: auth.ID, Provider: provider, Model: resultModel, RouteModel: routeModel, Success: false, Error: resultErrorFromError(emptyErr), Options: execOpts, AccessToken: accessToken, CredentialVersion: auth.CredentialVersion, RegistrationEpoch: auth.RegistrationEpoch, ExecutionSeq: executionSeq}
+			result := Result{AuthID: auth.ID, AccountID: auth.ConfiguredAccountID(), accountIDCaptured: true, Provider: provider, Model: resultModel, RouteModel: routeModel, Success: false, Error: resultErrorFromError(emptyErr), Options: execOpts, AccessToken: accessToken, CredentialVersion: auth.CredentialVersion, RegistrationEpoch: auth.RegistrationEpoch, ExecutionSeq: executionSeq}
 			m.recordExecutionResult(execCtx, result, auth, ephemeralResult)
 			if idx < len(execModels)-1 {
 				lastErr = emptyErr

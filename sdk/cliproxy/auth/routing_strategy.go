@@ -1,6 +1,6 @@
 package auth
 
-import "strings"
+import internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 
 const (
 	// RoutingStrategyRoundRobin rotates across ready credentials.
@@ -13,16 +13,7 @@ const (
 
 // NormalizeRoutingStrategy canonicalizes supported routing strategy names and aliases.
 func NormalizeRoutingStrategy(strategy string) (string, bool) {
-	switch strings.ToLower(strings.TrimSpace(strategy)) {
-	case "", RoutingStrategyRoundRobin, "roundrobin", "rr":
-		return RoutingStrategyRoundRobin, true
-	case RoutingStrategyWeightedRoundRobin, "weightedroundrobin", "wrr":
-		return RoutingStrategyWeightedRoundRobin, true
-	case RoutingStrategyFillFirst, "fillfirst", "ff":
-		return RoutingStrategyFillFirst, true
-	default:
-		return "", false
-	}
+	return internalconfig.NormalizeRoutingStrategy(strategy)
 }
 
 // SelectorForRoutingStrategy returns the built-in selector for the supplied strategy.

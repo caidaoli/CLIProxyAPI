@@ -91,10 +91,8 @@ func normalizedRoutingRuntimeState(cfg *config.Config) routingRuntimeState {
 		return state
 	}
 
-	// Reuse the shared normalizer so aliases (rr/ff/sf) stay in lockstep with
-	// SelectorForRoutingStrategy and the management API.
-	if normalized, ok := coreauth.NormalizeRoutingStrategy(cfg.Routing.Strategy); ok {
-		state.strategy = normalized
+	if strategy, ok := config.NormalizeRoutingStrategy(cfg.Routing.Strategy); ok {
+		state.strategy = strategy
 	}
 	state.sessionAffinity = cfg.Routing.SessionAffinity
 	if ttl := strings.TrimSpace(cfg.Routing.SessionAffinityTTL); ttl != "" {
