@@ -698,10 +698,7 @@ func (m *Manager) updateInternalLocked(ctx context.Context, base, auth *Auth, mo
 			if auth.LastError == nil && existing.LastError != nil {
 				auth.LastError = cloneError(existing.LastError)
 			}
-			observation := mergeQuotaObservation(auth.Quota, existing.Quota)
-			auth.Quota = existing.Quota.Clone()
-			auth.Quota.ObservedAt = observation.ObservedAt
-			auth.Quota.Signals = observation.Signals
+			copyCooldownFields(&auth.Quota, existing.Quota)
 			auth.cooldownRecordedSeq = existing.cooldownRecordedSeq
 			auth.forceCooldownUntil = existing.forceCooldownUntil
 			auth.quotaForceCooldownUntil = existing.quotaForceCooldownUntil
@@ -844,11 +841,8 @@ func (m *Manager) updateInternalLocked(ctx context.Context, base, auth *Auth, mo
 					auth.NextRetryAfter = auth.credentialRetryAfter
 				}
 			}
-			// Preserve cooldown fields; keep the newest observation snapshot.
-			observation := mergeQuotaObservation(auth.Quota, existing.Quota)
-			auth.Quota = existing.Quota.Clone()
-			auth.Quota.ObservedAt = observation.ObservedAt
-			auth.Quota.Signals = observation.Signals
+			// Preserve cooldown fields without overwriting passive observation snapshots.
+			copyCooldownFields(&auth.Quota, existing.Quota)
 			auth.cooldownRecordedSeq = existing.cooldownRecordedSeq
 			auth.forceCooldownUntil = existing.forceCooldownUntil
 			auth.quotaForceCooldownUntil = existing.quotaForceCooldownUntil
@@ -926,6 +920,13 @@ func (m *Manager) updateInternalLocked(ctx context.Context, base, auth *Auth, mo
 					}
 				}
 			}
+		}
+	}
+	if sameQuotaObservationAccount(existing, auth) {
+		observation := mergeQuotaObservation(existing.Quota.Clone(), auth.Quota)
+		if !observation.ObservedAt.IsZero() {
+			auth.Quota.ObservedAt = observation.ObservedAt
+			auth.Quota.Signals = observation.Signals
 		}
 	}
 	preserveAuthRecoveryWatermarks(auth, existing)
